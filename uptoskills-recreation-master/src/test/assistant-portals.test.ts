@@ -56,4 +56,34 @@ describe('assistant portal navigation regressions', () => {
     expect(publicAssistant).toContain("await import('../../services/publicRagService')");
     expect(internsAssistant).toContain("import('../../services/internsRagService')");
   });
+
+  it('pins both AI assistant buttons to the bottom-right corner with fixed positioning on mobile screens', () => {
+    const publicAssistant = source('components/ai/PublicAIAssistant.tsx');
+    const internsAssistant = source('components/ai/InternsOSAIAssistant.tsx');
+    const indexCss = source('index.css');
+
+    for (const assistant of [publicAssistant, internsAssistant]) {
+      expect(assistant).toContain('const isMobile = viewport.width < 640');
+      expect(assistant).toContain('disabled: isMobile');
+      expect(assistant).toContain('ai-assistant-container');
+      expect(assistant).toContain('bottom-4 right-4');
+      expect(assistant).toContain('sm:bottom-auto sm:right-auto');
+      expect(assistant).toContain('style={isMobile ? undefined : drag.style}');
+    }
+
+    expect(indexCss).toContain('@media (max-width: 639px)');
+    expect(indexCss).toContain('.ai-assistant-container');
+    expect(indexCss).toContain('position: fixed !important;');
+    expect(indexCss).toContain('right: 1rem !important;');
+  });
+
+  it('auto-sends quick reply prompts immediately on click across all assistant interfaces', () => {
+    const publicAssistant = source('components/ai/PublicAIAssistant.tsx');
+    const internsAssistant = source('components/ai/InternsOSAIAssistant.tsx');
+    const internsPage = source('pages/interns-os/InternsAssistantPage.tsx');
+
+    expect(publicAssistant).toContain('onClick={() => void submitQuery(item.prompt)}');
+    expect(internsAssistant).toContain('onClick={() => void submitQuery(item.prompt)}');
+    expect(internsPage).toContain('onClick={() => void submitQuery(p)}');
+  });
 });

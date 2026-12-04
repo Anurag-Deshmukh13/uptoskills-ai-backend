@@ -459,3 +459,23 @@ html.light .bg-blue-950\/80 {
     opacity: 0.75;
   }
 }
+
+/* Keep the floating AI assistant button & panel pinned to bottom-right on mobile screens */
+@media (max-width: 639px) {
+  .ai-assistant-container {
+    position: fixed !important;
+    left: auto !important;
+    top: auto !important;
+    right: 1rem !important;
+    bottom: max(1rem, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .ai-assistant-container[data-open='true'] {
+    right: 0.5rem !important;
+    bottom: max(0.5rem, env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .ai-assistant-dialog {
+    transform: none !important;
+  }
+}

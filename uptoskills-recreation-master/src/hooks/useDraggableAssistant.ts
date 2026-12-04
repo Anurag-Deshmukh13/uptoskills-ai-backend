@@ -33,6 +33,7 @@ interface UseDraggableAssistantOptions {
   scope: AssistantScope;
   margin?: number;
   keyboardStep?: number;
+  disabled?: boolean;
 }
 
 export interface DraggableAssistant {
@@ -62,7 +63,8 @@ const MOUSE_MOVE_THRESHOLD = 4;
 export function useDraggableAssistant({
   scope,
   margin = ASSISTANT_EDGE_MARGIN,
-  keyboardStep = 16
+  keyboardStep = 16,
+  disabled = false
 }: UseDraggableAssistantOptions): DraggableAssistant {
   const anchorStorageKey = assistantAnchorStorageKey(scope);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -93,6 +95,7 @@ export function useDraggableAssistant({
   }, [anchorStorageKey]);
 
   const syncFromAnchor = useCallback((reason: ReclampReason) => {
+    if (disabled) return;
     const element = elementSize();
     if (element.width === 0 || element.height === 0) return;
 
@@ -113,7 +116,7 @@ export function useDraggableAssistant({
         commitAnchor(clampedAnchor);
       }
     }
-  }, [applyPosition, anchorStorageKey, commitAnchor, elementSize, margin]);
+  }, [applyPosition, anchorStorageKey, commitAnchor, disabled, elementSize, margin]);
 
   useLayoutEffect(() => {
     if (typeof window === 'undefined') return;
@@ -231,6 +234,7 @@ export function useDraggableAssistant({
   }, [commitAnchor, elementSize, detachListeners]);
 
   const startDrag = useCallback((event: React.PointerEvent<HTMLElement>) => {
+    if (disabled) return;
     if (event.button !== 0 && event.pointerType !== 'touch') return;
 
     const rect = containerRef.current?.getBoundingClientRect();
@@ -296,6 +300,7 @@ export function useDraggableAssistant({
   }, []);
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLElement>) => {
+    if (disabled) return;
     if (event.key === 'Home') {
       event.preventDefault();
       const element = elementSize();
@@ -347,7 +352,7 @@ export function useDraggableAssistant({
 
   return {
     containerRef,
-    style: position
+    style: !disabled && position
       ? { left: `${position.left}px`, top: `${position.top}px` }
       : { right: `${margin}px`, bottom: `${margin}px` },
     isDragging,

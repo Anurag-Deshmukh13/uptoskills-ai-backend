@@ -289,8 +289,9 @@ export const InternsAssistantPage: React.FC = () => {
             <button
               type="button"
               key={i}
-              onClick={() => setInput(p)}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 whitespace-nowrap border border-slate-700 transition-colors"
+              disabled={loading}
+              onClick={() => void submitQuery(p)}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 whitespace-nowrap border border-slate-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {p}
             </button>

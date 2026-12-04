@@ -85,11 +85,12 @@ export const InternsOSAIAssistant: React.FC = () => {
   const inputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const userInitiatedSpeechRef = useRef(false);
-  const drag = useDraggableAssistant({ scope: 'interns_os' });
   const [viewport, setViewport] = useState({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 800
   });
+  const isMobile = viewport.width < 640;
+  const drag = useDraggableAssistant({ scope: 'interns_os', disabled: isMobile });
   const shouldAutoScrollRef = useRef(true);
   const revealTimers = useRef(new Map());
   const progressiveRevealEnabled = isAssistantProgressiveRevealEnabled();
@@ -455,23 +456,33 @@ export const InternsOSAIAssistant: React.FC = () => {
   const panelOffsetY = globalTop - baseTop;
 
   return (
-    <div ref={drag.containerRef} style={drag.style} className="fixed z-50">
+    <div
+      ref={drag.containerRef}
+      data-open={isOpen ? 'true' : 'false'}
+      style={isMobile ? undefined : drag.style}
+      className={`fixed z-50 ai-assistant-container ${isOpen ? 'bottom-2 right-2' : 'bottom-4 right-4'} sm:bottom-auto sm:right-auto`}
+    >
       {!isOpen && (
         <button
           ref={launcherRef}
           type="button"
-          onPointerDown={drag.startDrag}
+          onPointerDown={isMobile ? undefined : drag.startDrag}
           onClick={() => {
-            if (drag.consumeDrag()) return;
+            if (!isMobile && drag.consumeDrag()) return;
             setIsOpen(true);
           }}
           aria-expanded={false}
-          title="Drag to move; click to open"
+          title={isMobile ? 'Ask Mentor' : 'Drag to move; click to open'}
           className="group flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-gradient-to-r from-orange-600 via-amber-600 to-emerald-600 hover:from-orange-500 hover:via-amber-500 hover:to-emerald-500 text-white font-semibold shadow-[0_8px_28px_rgba(234,88,12,0.45)] hover:shadow-[0_12px_34px_rgba(245,158,11,0.65)] hover:-translate-y-0.5 active:scale-95 transition-all duration-200 border border-white/25 ring-1 ring-amber-400/30 min-h-[44px] touch-none select-none"
-          style={{ userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none', touchAction: 'none' }}
-          aria-label="Open Ask Mentor (drag to reposition)"
+          style={{
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
+            WebkitTouchCallout: 'none',
+            touchAction: isMobile ? 'manipulation' : 'none'
+          }}
+          aria-label={isMobile ? 'Open Ask Mentor' : 'Open Ask Mentor (drag to reposition)'}
         >
-          <GripVertical className="w-3.5 h-3.5 text-white/60 group-hover:text-white/90 transition-colors" aria-hidden="true" />
+          <GripVertical className="hidden sm:block w-3.5 h-3.5 text-white/60 group-hover:text-white/90 transition-colors" aria-hidden="true" />
           <span className="flex items-center justify-center w-6 h-6 rounded-full bg-white/15 backdrop-blur-sm">
             <Sparkles className="w-3.5 h-3.5 text-amber-200" aria-hidden="true" />
           </span>
@@ -487,8 +498,8 @@ export const InternsOSAIAssistant: React.FC = () => {
         <div
           role="dialog"
           aria-label="Interns OS Workflow Assistant"
-          className="w-[calc(100vw-1rem)] sm:w-[440px] max-w-[min(440px,calc(100vw-1rem))] h-[min(560px,calc(100dvh-5.5rem))] rounded-2xl bg-[#1f2937] border border-gray-700 shadow-2xl flex flex-col overflow-hidden"
-          style={{ transform: `translate(${panelOffsetX}px, ${panelOffsetY}px)` }}
+          className="ai-assistant-dialog w-[calc(100vw-1rem)] sm:w-[440px] max-w-[min(440px,calc(100vw-1rem))] h-[min(560px,calc(100dvh-5.5rem))] rounded-2xl bg-[#1f2937] border border-gray-700 shadow-2xl flex flex-col overflow-hidden"
+          style={isMobile ? undefined : { transform: `translate(${panelOffsetX}px, ${panelOffsetY}px)` }}
         >
           <div className="bg-gradient-to-r from-orange-950 via-gray-900 to-[#1f2937] p-3.5 sm:p-4 border-b border-gray-700 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -498,7 +509,7 @@ export const InternsOSAIAssistant: React.FC = () => {
                 onKeyDown={drag.handleKeyDown}
                 aria-label="Move AI assistant"
                 title="Drag to move; arrow keys to reposition; Home resets"
-                className={`p-1.5 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors touch-none select-none ${drag.isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+                className={`hidden sm:inline-flex p-1.5 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors touch-none select-none ${drag.isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
               >
                 <GripVertical className="w-4 h-4" aria-hidden="true" />
               </button>
@@ -539,7 +550,7 @@ export const InternsOSAIAssistant: React.FC = () => {
                 onClick={drag.resetPosition}
                 title="Reset assistant position"
                 aria-label="Reset assistant position"
-                className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors"
+                className="hidden sm:inline-flex p-2 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors"
               >
                 <LocateFixed className="w-4 h-4" />
               </button>
@@ -704,34 +715,22 @@ export const InternsOSAIAssistant: React.FC = () => {
           </div>
 
           <div className="px-3 py-2 bg-gray-900/90 border-t border-gray-800 flex items-center gap-1.5 overflow-x-auto text-[11px]">
-            <button
-              type="button"
-              onClick={() => { setInput('How do I submit task proof?'); inputRef.current?.focus(); }}
-              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
-            >
-              Task Proof
-            </button>
-            <button
-              type="button"
-              onClick={() => { setInput('What is the attendance check-in rule?'); inputRef.current?.focus(); }}
-              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
-            >
-              Attendance Rule
-            </button>
-            <button
-              type="button"
-              onClick={() => { setInput('How are mentor ratings scored?'); inputRef.current?.focus(); }}
-              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
-            >
-              Grading Rubric
-            </button>
-            <button
-              type="button"
-              onClick={() => { setInput('When are cohort standup meetings held?'); inputRef.current?.focus(); }}
-              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
-            >
-              Standup Schedule
-            </button>
+            {[
+              { label: 'Task Proof', prompt: 'How do I submit task proof?' },
+              { label: 'Attendance Rule', prompt: 'What is the attendance check-in rule?' },
+              { label: 'Grading Rubric', prompt: 'How are mentor ratings scored?' },
+              { label: 'Standup Schedule', prompt: 'When are cohort standup meetings held?' }
+            ].map(item => (
+              <button
+                key={item.label}
+                type="button"
+                disabled={isTyping}
+                onClick={() => void submitQuery(item.prompt)}
+                className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           <form onSubmit={handleSend} className="p-3 bg-[#1f2937] border-t border-gray-700 flex items-center gap-2">
