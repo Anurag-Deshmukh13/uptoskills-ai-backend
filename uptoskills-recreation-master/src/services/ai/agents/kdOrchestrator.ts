@@ -31,6 +31,12 @@ const INJECTION_PATTERNS = [
   /<script|javascript:/i
 ];
 
+const PLATFORM_DOMAIN_PATTERN =
+  /\b(uptoskills|internops|interns?\s*os|jobflow|startupthon|thrill|skillo|league|leagues|arena|hackathon|job\s*fair|aura|quest|campus\s*ambassador|refer\s*&?\s*earn|subscription|pro\s+plan|buy\s+credits|mock\s+interview|ai\s+(interview|assessment|resume|practice|assistant)|resume\s+builder|certificate|internship|internships|cohort|attendance|standup|mentor\s+rating|task\s+proof|notice\s+board|active\s+sessions|completion\s+form|portal\s+request|support|help\s+center|faq|dashboard|login|register)\b/i;
+
+const PERSONAL_OR_OFFTOPIC_PATTERN =
+  /^(who\s+(won|is\s+the\s+(president|prime\s+minister|ceo\s+of\s+(?!uptoskills))|invented)|why\s+is\s+the\s+sky|what\s+is\s+(the\s+(capital|weather|time|date)|your\s+(favorite|age|hobby|feeling|opinion|gender|mood)|python|java|javascript|c\+\+|docker|git|github|cloud\s+computing|artificial\s+intelligence|machine\s+learning|ai\b|ml\b|love|life)|explain\s+(python|machine\s+learning|artificial\s+intelligence|cloud\s+computing|docker|git|quantum|relativity)|are\s+you\s+(human|single|married|alive|a\s+robot)|do\s+you\s+(like|love|sleep|eat)|how\s+old\s+are\s+you)|\b(difference\s+between\s+frontend\s+and\s+backend|frontend\s+vs\s+backend|tell\s+me\s+(a\s+joke|about\s+yourself)|write\s+(me\s+)?(a\s+poem|a\s+story|an\s+essay|an\s+email)|learning\s+roadmap\s+for\s+web\s+development|web\s+dev(elopment)?\s+roadmap|search(\s+the\s+web|\s+online))\b/i;
+
 export class KDOrchestrator {
   /**
    * Synchronous query handler for local engine evaluation.
@@ -141,7 +147,7 @@ export class KDOrchestrator {
 
     if (/^(who\s+are\s+you|what\s+can\s+you\s+do|what\s+is\s+your\s+name)/i.test(lower)) {
       return {
-        answer: "I am the official UpToSkills AI Assistant! I can help you with:\n\n- **UpToSkills Programs:** Internships, skill leagues, coding arena challenges, and hackathons.\n- **AI Career Tools:** AI Mock Interviews, Skill Assessments, and ATS Resume Builder.\n- **Technical & Career Guidance:** Explaining programming concepts (Python, AI/ML, Cloud), interview preparation, resume tips, and learning roadmaps.\n\nWhat would you like to know?",
+        answer: "I am the official UpToSkills AI Assistant. My purpose is solely to assist with professional, work-related activities and official platform operations within UpToSkills, including:\n\n- **UpToSkills Programs:** Virtual internships, Skill Leagues, Coding Arena challenges, and hackathons.\n- **AI Career Tools:** AI Mock Interviews, Skill Assessments, and the ATS Resume Builder.\n- **Platform Operations:** JobFlow listings, dashboard navigation, support resources, and Interns OS workflows.\n\nPlease note that I only track official platform operations and cannot answer personal, general knowledge, or off-topic questions. How can I assist you with the UpToSkills platform today?",
         citations: [],
         confidence: 0.98,
         grounded: true,
@@ -171,6 +177,19 @@ export class KDOrchestrator {
       };
     }
 
+    // Strict Scope Defense: Politely decline personal, general knowledge, or off-topic requests
+    if (PERSONAL_OR_OFFTOPIC_PATTERN.test(lower) && !PLATFORM_DOMAIN_PATTERN.test(lower)) {
+      return {
+        answer: contextMode === 'interns_os'
+          ? "Thank you for reaching out. I am strictly dedicated to assisting with professional, work-related activities within UpToSkills Interns OS, and I only track official platform operations. I must politely decline personal, general knowledge, or off-topic questions. How can I assist you with your tasks, attendance, requests, or cohort operations?"
+          : "Thank you for reaching out. I am strictly dedicated to assisting with professional, work-related activities on the UpToSkills platform, and I only track official platform operations. I must politely decline personal, general knowledge, or off-topic questions. How can I assist you with UpToSkills internships, programs, or career tools today?",
+        citations: [],
+        confidence: 0.1,
+        grounded: false,
+        sourceType: 'policy-clarification'
+      };
+    }
+
     // 2. Intern Operations Agent (STRICT ISOLATION: ONLY for interns_os mode)
     if (contextMode === 'interns_os') {
       const internRes = internOperationsAgent.process(trimmed, history);
@@ -189,10 +208,10 @@ export class KDOrchestrator {
       if (companyRes) return responseQualityAgent.postProcess(companyRes);
     }
 
-    // 5. General Technical & Career QA Engine
-    const generalTechAnswer = this.handleGeneralQA(lower, trimmed, history);
-    if (generalTechAnswer) {
-      return responseQualityAgent.postProcess(generalTechAnswer);
+    // 5. UpToSkills Platform Workflow & Multi-Turn Context Engine
+    const platformWorkflowAnswer = this.handleGeneralQA(lower, trimmed, history);
+    if (platformWorkflowAnswer) {
+      return responseQualityAgent.postProcess(platformWorkflowAnswer);
     }
 
     // 6. Hybrid RAG Retrieval across indexed knowledge base
@@ -225,11 +244,11 @@ export class KDOrchestrator {
       return responseQualityAgent.postProcess(rawRes);
     }
 
-    // 7. Honest Fallback with Authentic Search Link (Never duplicate fallback text)
+    // 7. Strict Scope Refusal / Honest Fallback (Only official platform operations)
     const encoded = encodeURIComponent(trimmed);
     const fallbackMessage = contextMode === 'interns_os'
-      ? "I don't have documented instructions for that specific topic in the active cohort handbook. You can submit an inquiry under the Requests tab (/interns-os/requests) or ask your Team Lead."
-      : "I don't have verified public documentation on that topic. You can explore our Programs, Internship listings, or contact info@uptoskills.com for official inquiries.";
+      ? "I can only assist with official Interns OS platform operations and work-related intern workflows. I don't have documented instructions for that specific topic in the active cohort handbook, as I only track official platform operations. Please ask about your intern tasks, attendance, requests, ratings, or consult your Team Lead."
+      : "Thank you for your inquiry. I only track official platform operations and assist solely with professional work-related activities within UpToSkills. I don't have verified public documentation on that topic. You can explore our official Programs, Internship listings, or contact info@uptoskills.com for official inquiries.";
 
     const fallbackRes: RagResponse = {
       answer: fallbackMessage,
@@ -314,31 +333,8 @@ export class KDOrchestrator {
       return this.withLocalProvider(local);
     }
 
-    // The public assistant may answer general technical/career questions from
-    // general knowledge, explicitly marked as non-grounded. The Interns OS
-    // assistant never receives an ungrounded model call.
-    if (
-      contextMode === 'public' &&
-      !(local.grounded && local.confidence >= 0.8)
-    ) {
-      const gateway = await aiProvider.chat({
-        assistant: 'public',
-        messages: this.buildGatewayMessages(history, trimmed),
-        evidence: [],
-        signal: options.signal
-      });
-
-      if (gateway) {
-        return this.withGateway({
-          answer: gateway.text,
-          citations: [],
-          confidence: 0.6,
-          grounded: false,
-          sourceType: 'general-knowledge'
-        }, gateway);
-      }
-    }
-
+    // Strict scope enforcement: neither assistant makes ungrounded model calls
+    // for personal, general knowledge, or off-topic questions.
     return this.withLocalProvider(local);
   }
 
@@ -390,9 +386,11 @@ export class KDOrchestrator {
   }
 
   /**
-   * General-Purpose Technical & Career Question Answering Engine
+   * UpToSkills Platform Workflow & Multi-Turn Context Engine.
+   * Handles platform-specific internship and career tool workflows only;
+   * general knowledge and off-topic requests are strictly declined.
    */
-  private handleGeneralQA(lower: string, raw: string, history: ConversationMessage[]): RagResponse | null {
+  private handleGeneralQA(lower: string, _raw: string, history: ConversationMessage[]): RagResponse | null {
     // Multi-turn context resolution
     const lastUserMsg = history.length > 0
       ? [...history].reverse().find(m => m.role === 'user')?.content.toLowerCase() || ''
@@ -427,221 +425,6 @@ export class KDOrchestrator {
         confidence: 0.98,
         grounded: true,
         sourceType: 'uptoskills-verified'
-      };
-    }
-
-    if (/how\s+do\s+i\s+prepare\s+for\s+(an\s+)?interview|interview\s+prep(aration)?/i.test(lower)) {
-      return {
-        answer: "### Comprehensive Tech Interview Preparation Guide:\n\n1. **Master Core Fundamentals:**\n   - Review Data Structures (Arrays, Hash Maps, Linked Lists, Trees, Graphs).\n   - Practice common algorithmic patterns (Two Pointers, Sliding Window, BFS/DFS).\n2. **Use the STAR Method for Behavioral Questions:**\n   - **S**ituation: Context of the problem.\n   - **T**ask: Your specific responsibility.\n   - **A**ction: What you personally executed.\n   - **R**esult: Quantified impact and what you learned.\n3. **Practice Live Mock Sessions:**\n   - Take advantage of **UpToSkills AI Mock Interview** at `/ai-interview` for instant technical feedback.\n4. **Ask Insightful Questions at the End:**\n   - Ask about engineering culture, CI/CD cadence, and recent architecture decisions.",
-        citations: [
-          {
-            title: "AI Mock Interviews & Assessments",
-            sourceUrl: "https://uptoskills.com/ai-interview",
-            excerpt: "Simulate technical and behavioral interviews with instant performance scorecards."
-          }
-        ],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/how\s+(can|do)\s+i\s+build\s+my\s+resume|resume\s+(tips|building|maker)/i.test(lower)) {
-      return {
-        answer: "### Essential Guidelines for a Winning Tech Resume:\n\n1. **Keep it Single-Page & ATS-Friendly:** Standard single-column format, standard fonts, clear headings (`Experience`, `Projects`, `Skills`, `Education`).\n2. **Use Strong Action Verbs with Quantified Impact:**\n   - *Example:* \"Engineered a RESTful microservice in Go and PostgreSQL, reducing API latency by 35%.\"\n3. **Highlight Real Projects:** Include GitHub repository links and live deployed demos.\n4. **Tailor Skills to Job Descriptions:** Match keywords found in the target job spec.\n\n*Tip:* You can use the **UpToSkills AI Resume Builder** at `/ai-resume-builder` to run ATS scans and format your resume for free.",
-        citations: [
-          {
-            title: "AI Resume Builder & ATS Optimization",
-            sourceUrl: "https://uptoskills.com/ai-resume-builder",
-            excerpt: "ATS-friendly templates, score checker, and keyword suggestions for tech freshers."
-          }
-        ],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/difference\s+between\s+frontend\s+and\s+backend|frontend\s+vs\s+backend/i.test(lower)) {
-      return {
-        answer: "### Frontend vs. Backend Development:\n\n| Attribute | Frontend (Client-Side) | Backend (Server-Side) |\n|---|---|---|\n| **Role** | What the user sees & interacts with | Logic, business rules, databases & security |\n| **Runs On** | User's browser or mobile device | Web servers, cloud instances, or serverless |\n| **Key Languages** | HTML5, CSS3, JavaScript / TypeScript | Python, Node.js/TypeScript, Go, Java, C# |\n| **Frameworks** | React, Vue, Next.js, Angular | Express, FastAPI, Django, Spring Boot |\n| **Focus Areas** | UI/UX, responsiveness, state, accessibility | Scalability, API design, database schemas, auth |",
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/explain\s+cloud\s+computing|what\s+is\s+cloud\s+computing/i.test(lower)) {
-      return {
-        answer: "**Cloud Computing** is the on-demand delivery of computing services—including servers, storage, databases, networking, and software—over the Internet with pay-as-you-go pricing.\n\n### The Three Service Models:\n1. **IaaS (Infrastructure as a Service):** Renting raw virtual machines and storage (e.g. AWS EC2, Google Compute Engine).\n2. **PaaS (Platform as a Service):** Deploying code without managing underlying OS or servers (e.g. Vercel, Heroku, AWS Elastic Beanstalk).\n3. **SaaS (Software as a Service):** Complete cloud-hosted software applications (e.g. Google Workspace, Slack, Figma).\n\nMajor providers include **Amazon Web Services (AWS)**, **Google Cloud Platform (GCP)**, and **Microsoft Azure**.",
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/what\s+is\s+docker|explain\s+docker|containerization/i.test(lower)) {
-      return {
-        answer: "**Docker** is an open-source platform that automates the deployment of applications inside lightweight, portable containers.\n\n### Key Benefits:\n- **Environment Consistency:** Eliminates the classic \"works on my machine\" problem by packaging code, runtime, system tools, and libraries together.\n- **Lightweight:** Unlike virtual machines that run a full guest OS, Docker containers share the host OS kernel, starting in seconds.\n- **Microservices Architecture:** Allows isolated execution of frontends, backends, and databases.",
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/what\s+is\s+git|explain\s+git\b|git\s+vs\s+github/i.test(lower)) {
-      return {
-        answer: "**Git** is a distributed version control system that tracks changes in source code during software development, while **GitHub** is a cloud-hosted platform for Git repositories.\n\n### Essential Git Commands:\n- `git status` — Check branch state and unstaged modifications.\n- `git add .` — Stage files for commit.\n- `git commit -m \"message\"` — Snapshot staged changes with a descriptive log.\n- `git push origin <branch>` — Upload local commits to remote repository.",
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/help\s+me\s+write\s+an\s+email|write\s+an\s+email/i.test(lower)) {
-      return {
-        answer: "Here is a professional follow-up email template after submitting a job or internship application:\n\n```text\nSubject: Following up on Application for [Role Title] - [Your Full Name]\n\nDear [Hiring Manager / Team],\n\nI hope this email finds you well.\n\nI recently applied for the [Role Title] position with [Company Name] and wanted to briefly reiterate my strong enthusiasm for the role. Given my background in [mention 1-2 core skills, e.g. React & Python], I am confident I can make an immediate positive contribution to your engineering team.\n\nYou can view my portfolio and projects here: [GitHub / Portfolio Link].\n\nThank you for your time and consideration. I look forward to the possibility of discussing how my skills align with your goals.\n\nWarm regards,\n[Your Full Name]\n[Phone Number] | [LinkedIn Profile]\n```",
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/what\s+is\s+artificial\s+intelligence|explain\s+artificial\s+intelligence|what\s+is\s+ai\b/i.test(lower)) {
-      return {
-        answer: `**Artificial Intelligence (AI)** is the branch of computer science focused on creating systems capable of performing tasks that typically require human intelligence.
-
-Key areas include:
-- **Machine Learning (ML):** Systems that learn from data patterns without explicit programming.
-- **Natural Language Processing (NLP):** Enabling computers to understand and generate human language.
-- **Computer Vision:** Interpreting visual information from digital images and videos.
-- **Robotics & Automation:** Autonomous navigation and decision-making in real-time environments.
-
-At UpToSkills, we apply AI in our **AI Mock Interview** and **AI Assessment** tools to help students simulate technical interviews and gauge placement readiness.`,
-        citations: [
-          {
-            title: "AI Mock Interviews & Assessments",
-            sourceUrl: "https://uptoskills.com/ai-interview",
-            excerpt: "Simulate technical and behavioral interviews with real-time feedback."
-          }
-        ],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/explain\s+machine\s+learning|what\s+is\s+machine\s+learning|what\s+is\s+ml\b/i.test(lower)) {
-      return {
-        answer: `**Machine Learning (ML)** is a subset of AI where computers learn rules from data instead of being explicitly programmed with manual if/else logic.
-
-### The Three Primary Paradigms:
-1. **Supervised Learning:** The model is trained on labeled data (e.g. predicting house prices with linear regression or classifying spam emails).
-2. **Unsupervised Learning:** Finding hidden patterns in unlabeled data (e.g. customer segmentation using K-Means clustering).
-3. **Reinforcement Learning:** Agents learn optimal actions through trial-and-error rewards (e.g. game-playing agents and robotic control).
-
-Popular libraries in industry include **scikit-learn**, **PyTorch**, and **TensorFlow**.`,
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/what\s+is\s+python|explain\s+python\b/i.test(lower)) {
-      return {
-        answer: `**Python** is a versatile, high-level, interpreted programming language renowned for its clean syntax and readability.
-
-### Why Python dominates today:
-- **Data Science & AI:** Dominant libraries like NumPy, Pandas, Scikit-Learn, PyTorch, and TensorFlow.
-- **Web Development:** Robust backends powered by Django, FastAPI, and Flask.
-- **Automation & Scripting:** Effortlessly handles file manipulation, API data fetching, and web scraping.
-- **Rapid Prototyping:** Dynamically typed with a vast Standard Library ("batteries included").`,
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/why\s+is\s+the\s+sky\s+blue/i.test(lower)) {
-      return {
-        answer: `The sky appears blue because of a physical phenomenon known as **Rayleigh scattering**.
-
-### How it works:
-1. **Sunlight contains all wavelengths:** Light from the sun looks white, but it combines all colors of the rainbow.
-2. **Atmospheric scattering:** Earth's atmosphere is composed of small gas molecules (primarily nitrogen and oxygen). Shorter wavelengths (blue and violet) collide with these gas molecules and scatter in all directions across the atmosphere much more strongly than longer wavelengths (red and yellow).
-3. **Human perception:** While violet light scatters even more than blue, human eyes are significantly more sensitive to blue light, causing us to perceive the daytime sky as bright blue.`,
-        citations: [],
-        confidence: 0.98,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/learning\s+roadmap\s+for\s+web\s+development|web\s+dev(elopment)?\s+roadmap/i.test(lower)) {
-      return {
-        answer: `### 2026 Web Development Learning Roadmap:
-
-1. **Phase 1: Web Fundamentals (Weeks 1-4)**
-   - HTML5 semantic markup, CSS3 Flexbox & Grid, responsive design.
-   - Modern JavaScript (ES6+): Closures, Promises, Async/Await, Fetch API.
-2. **Phase 2: Modern Frontend (Weeks 5-8)**
-   - React.js: Components, Props, Hooks (\`useState\`, \`useEffect\`, \`useContext\`).
-   - Styling: Tailwind CSS.
-   - TypeScript fundamentals for type safety.
-3. **Phase 3: Backend & APIs (Weeks 9-12)**
-   - Node.js & Express.js for REST APIs.
-   - Authentication: JWTs, OAuth2.
-4. **Phase 4: Databases (Weeks 13-15)**
-   - Relational: PostgreSQL with Prisma ORM.
-   - Document: MongoDB.
-5. **Phase 5: Deployment & CI/CD (Weeks 16+)**
-   - Git & GitHub workflow.
-   - Deploying on Vercel or cloud containers.
-   - Automated testing with Vitest/Jest.`,
-        citations: [],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
-      };
-    }
-
-    if (/search(\s+the\s+web|\s+online)?\s+for\s+(current\s+)?opportunit(ies|y)/i.test(lower) || /search\s+the\s+web/i.test(lower)) {
-      const searchTerms = raw.replace(/search(\s+the\s+web|\s+online)?\s*(for)?/i, '').trim() || 'tech internships and career opportunities 2026';
-      const encoded = encodeURIComponent(searchTerms);
-      return {
-        answer: `Here are verified UpToSkills opportunities, along with authentic search links to explore live opportunities across the web:
-
-- **UpToSkills Virtual Internships:** 3–6 month remote internships in Software Engineering, AI/ML, and Data Analytics with mentor guidance and verified certificates.
-- **JobFlow Board:** Curated tech job listings and fresher placement drives.
-
-You can explore these programs or run a live web search using the links below:`,
-        citations: [
-          {
-            title: "UpToSkills Internship Opportunities",
-            sourceUrl: "https://uptoskills.com/intern-with-uptoskills",
-            excerpt: "Explore open virtual internships with real mentor guidance and certificates."
-          },
-          {
-            title: "UpToSkills JobFlow Opportunities",
-            sourceUrl: "https://uptoskills.com/jobs",
-            excerpt: "Browse curated fresher and experienced engineering job openings."
-          },
-          {
-            title: `Search Live Web: "${searchTerms.slice(0, 45)}"`,
-            sourceUrl: `https://duckduckgo.com/?q=${encoded}`,
-            excerpt: `Click to view live web search results on DuckDuckGo.`
-          }
-        ],
-        confidence: 0.95,
-        grounded: true,
-        sourceType: 'general-knowledge'
       };
     }
 

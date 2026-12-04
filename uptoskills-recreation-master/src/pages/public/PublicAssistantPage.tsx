@@ -18,7 +18,7 @@ export const PublicAssistantPage: React.FC = () => (
         </div>
         <h1 className="text-3xl sm:text-5xl font-extrabold text-white">Your career and learning guide</h1>
         <p className="max-w-2xl mt-4 text-gray-400">
-          Ask grounded questions about technical topics, career preparation, and UpToSkills programs.
+          Ask about official UpToSkills platform operations, internships, Skill Leagues, and AI career tools.
           The assistant is open in the lower corner and ready to help.
         </p>
         <Link to="/dashboard" className="mt-8 inline-flex items-center gap-2 text-sm text-gray-300 hover:text-white">

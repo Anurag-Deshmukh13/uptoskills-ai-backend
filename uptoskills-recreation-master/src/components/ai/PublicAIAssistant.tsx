@@ -77,7 +77,7 @@ export const PublicAIAssistant: React.FC<PublicAIAssistantProps> = ({
     {
       id: 'welcome-pub',
       sender: 'assistant',
-      text: "Hello! Welcome to UpToSkills.\n\nI can help you with:\n- **Job-ready tech internships & cohorts**\n- **AI Resume Builder, ATS & Skill League features**\n- **Courses, hackathons & corporate hiring partners**\n- **Getting started in the UpToSkills Portal**\n\nWhat would you like to explore today?",
+      text: "Hello! Welcome to UpToSkills.\n\nI am strictly dedicated to assisting with professional work-related activities and official platform operations, including:\n- **Virtual Internships & JobFlow opportunities**\n- **AI Mock Interviews, Assessments & ATS Resume Builder**\n- **Skill Leagues, Arena, Hackathons & Startupthon**\n- **Platform navigation, Help Center & Interns OS access**\n\nHow can I assist you with the UpToSkills platform today?",
       timestamp: 'Just now'
     }
   ]);
@@ -749,7 +749,7 @@ export const PublicAIAssistant: React.FC<PublicAIAssistantProps> = ({
               value={input}
               onChange={e => setInput(e.target.value)}
               disabled={isTyping}
-              placeholder={isListening ? 'Listening... speak now' : 'Ask anything (Python, AI, internships, resume)...'}
+              placeholder={isListening ? 'Listening... speak now' : 'Ask about UpToSkills internships, tools, or platform operations...'}
               className={`flex-1 min-w-0 px-3 py-2 rounded-xl bg-gray-900 border text-xs sm:text-sm text-white placeholder-gray-500 focus:outline-none disabled:opacity-50 transition-colors ${
                 isListening ? 'border-red-500/80 ring-1 ring-red-500/40' : 'border-gray-700 focus:border-blue-500'
               }`}

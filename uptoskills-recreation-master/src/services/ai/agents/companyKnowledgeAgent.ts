@@ -207,18 +207,17 @@ Use these official links to access programs, portals, and available forms.`,
       return {
         answer: `### UpToSkills AI Assistant:
 
-The UpToSkills AI Assistant can help you with:
-- Explaining technical concepts such as Python, AI/ML, cloud, and web development.
-- Career preparation including interviews, resumes, and learning roadmaps.
-- UpToSkills programs such as virtual internships, Skill Leagues, and AI career tools.
-- Platform navigation and general guidance.
+The UpToSkills AI Assistant is strictly dedicated to official platform operations and professional, work-related activities within UpToSkills:
+- UpToSkills programs such as Virtual Internships, Skill Leagues, Coding Arena, and Hackathons.
+- Official AI career tools including AI Mock Interviews, AI Assessments, and the ATS Resume Builder.
+- Platform navigation, dashboard workflows, and official support resources.
 
-The assistant uses verified UpToSkills information and may direct you to official resources. It does not guarantee jobs, internships, certifications, or placements.`,
+Please note that the assistant only tracks official platform operations and politely declines personal, general knowledge, or off-topic requests. It does not guarantee jobs, internships, certifications, or placements.`,
         citations: [
           {
             title: "UpToSkills AI Assistant",
             sourceUrl: "https://uptoskills.com",
-            excerpt: "Technical concepts, career preparation, platform navigation, and program information."
+            excerpt: "Official UpToSkills platform operations, career tools, programs, and navigation."
           }
         ],
         confidence: 0.95,

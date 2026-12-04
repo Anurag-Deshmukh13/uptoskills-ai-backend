@@ -28,89 +28,45 @@ describe('PHASE 1 & 2 — AI ASSISTANT CONVERSATIONAL INTELLIGENCE & REALITY CHE
     expect(resBye.answer).toContain('Goodbye! Have a great day.');
   });
 
-  it('Public Assistant clearly explains its identity and capabilities', () => {
+  it('Public Assistant clearly explains its strict UpToSkills platform identity and scope', () => {
     const res = publicRagService.query('Who are you?');
     expect(res.answer).toContain('UpToSkills AI Assistant');
+    expect(res.answer).toContain('official platform operations');
     expect(res.answer).toContain('AI Mock Interviews');
-    expect(res.answer).toContain('Internships');
   });
 
-  it('Answers general technical questions: Artificial Intelligence', () => {
-    const res = publicRagService.query('What is artificial intelligence?');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Artificial Intelligence (AI)');
-    expect(res.answer).toContain('Machine Learning');
-    expect(res.answer).toContain('Natural Language Processing');
+  it('Politely declines general knowledge, personal, and off-topic questions consistently', () => {
+    const offTopicQueries = [
+      'What is artificial intelligence?',
+      'Explain machine learning.',
+      'What is Python?',
+      'What is the difference between frontend and backend?',
+      'Explain cloud computing.',
+      'What is Docker?',
+      'What is Git?',
+      'Help me write an email to follow up on a job application',
+      'Give me a learning roadmap for web development',
+      'Why is the sky blue?',
+      'What is your favorite hobby?',
+      'Tell me a joke'
+    ];
+
+    for (const q of offTopicQueries) {
+      const pubRes = publicRagService.query(q);
+      expect(pubRes.grounded).toBe(false);
+      expect(pubRes.answer).toContain('only track official platform operations');
+      expect(pubRes.answer.toLowerCase()).toContain('decline');
+
+      const internRes = internsRagService.query(q);
+      expect(internRes.grounded).toBe(false);
+      expect(internRes.answer).toContain('only track official platform operations');
+    }
   });
 
-  it('Answers general technical questions: Machine Learning', () => {
-    const res = publicRagService.query('Explain machine learning.');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Supervised Learning');
-    expect(res.answer).toContain('Unsupervised Learning');
-    expect(res.answer).toContain('scikit-learn');
-  });
-
-  it('Answers general technical questions: Python', () => {
-    const res = publicRagService.query('What is Python?');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Python');
-    expect(res.answer).toContain('NumPy');
-    expect(res.answer).toContain('Django');
-  });
-
-  it('Answers practical career questions: Interview Preparation', () => {
-    const res = publicRagService.query('How do I prepare for an interview?');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('STAR Method');
-    expect(res.answer).toContain('Data Structures');
-  });
-
-  it('Answers practical career questions: Resume Building', () => {
-    const res = publicRagService.query('How can I build my resume?');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('ATS');
-    expect(res.answer).toContain('Action Verbs');
-  });
-
-  it('Answers conceptual comparisons: Frontend vs Backend', () => {
-    const res = publicRagService.query('What is the difference between frontend and backend?');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Frontend');
-    expect(res.answer).toContain('Backend');
-    expect(res.answer).toContain('Client-Side');
-  });
-
-  it('Answers conceptual cloud questions: Cloud Computing', () => {
-    const res = publicRagService.query('Explain cloud computing.');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('IaaS');
-    expect(res.answer).toContain('PaaS');
-    expect(res.answer).toContain('SaaS');
-  });
-
-  it('Answers expanded technical concepts: Docker & Git', () => {
-    const resDocker = publicRagService.query('What is Docker?');
-    expect(resDocker.answer).toContain('container');
-
-    const resGit = publicRagService.query('What is Git?');
-    expect(resGit.answer).toContain('version control');
-  });
-
-  it('Generates professional email drafts: Follow-up email', () => {
-    const res = publicRagService.query('Help me write an email to follow up on a job application');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Subject:');
-    expect(res.answer).toContain('Dear [Hiring Manager');
-  });
-
-  it('Generates structured technical roadmaps: Web Development', () => {
-    const res = publicRagService.query('Give me a learning roadmap for web development');
-    expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Phase 1: Web Fundamentals');
-    expect(res.answer).toContain('Phase 2: Modern Frontend');
-    expect(res.answer).toContain('React');
-    expect(res.answer).toContain('Node.js');
+  it('Async queryAsync also refuses off-topic requests without ungrounded LLM generation', async () => {
+    const res = await publicRagService.queryAsync('What is Python?');
+    expect(res.grounded).toBe(false);
+    expect(res.answer).toContain('only track official platform operations');
   });
 
   it('Supports multi-turn context resolution across conversation turns', () => {
@@ -148,10 +104,10 @@ describe('PHASE 1 & 2 — AI ASSISTANT CONVERSATIONAL INTELLIGENCE & REALITY CHE
     expect(status.providerName).toBe('Local Grounded Engine');
   });
 
-  it('Asynchronous queryAsync works seamlessly and defaults safely to local engine without API key', async () => {
-    const res = await publicRagService.queryAsync('What is Python?');
+  it('Asynchronous queryAsync handles official UpToSkills queries cleanly without API key', async () => {
+    const res = await publicRagService.queryAsync('What is UpToSkills?');
     expect(res.grounded).toBe(true);
-    expect(res.answer).toContain('Python');
+    expect(res.answer).toContain('UpToSkills');
   });
 
   it('Interns OS Assistant supports natural greetings and leave context follow-ups', () => {
@@ -174,7 +130,7 @@ describe('PHASE 1 & 2 — AI ASSISTANT CONVERSATIONAL INTELLIGENCE & REALITY CHE
     expect(res.answer).toContain("I don't currently have the official internal documentation covering this information");
   });
 
-  describe('FINAL VERIFICATION — 10-QUERY TEST MATRIX', () => {
+  describe('FINAL VERIFICATION — PLATFORM-STRICT TEST MATRIX', () => {
     it('Query 1: "Hi" responds naturally', () => {
       const res = publicRagService.query('Hi');
       expect(res.sourceType).toBe('conversational');
@@ -187,35 +143,28 @@ describe('PHASE 1 & 2 — AI ASSISTANT CONVERSATIONAL INTELLIGENCE & REALITY CHE
       expect(res.answer).toContain("I'm doing well, thank you!");
     });
 
-    it('Query 3: "Explain machine learning." returns structured technical explanation', () => {
+    it('Query 3: "Explain machine learning." politely declines general knowledge', () => {
       const res = publicRagService.query('Explain machine learning.');
-      expect(res.grounded).toBe(true);
-      expect(res.answer).toContain('Supervised Learning');
-      expect(res.answer).toContain('Unsupervised Learning');
-      expect(res.answer).toContain('scikit-learn');
+      expect(res.grounded).toBe(false);
+      expect(res.answer).toContain('only track official platform operations');
     });
 
-    it('Query 4: "What is Python?" explains language, ecosystem and industry use', () => {
+    it('Query 4: "What is Python?" politely declines general knowledge', () => {
       const res = publicRagService.query('What is Python?');
-      expect(res.grounded).toBe(true);
-      expect(res.answer).toContain('Python');
-      expect(res.answer).toContain('Django');
-      expect(res.answer).toContain('NumPy');
+      expect(res.grounded).toBe(false);
+      expect(res.answer).toContain('only track official platform operations');
     });
 
-    it('Query 5: "Why is the sky blue?" explains Rayleigh scattering and wavelengths', () => {
+    it('Query 5: "Why is the sky blue?" politely declines off-topic trivia', () => {
       const res = publicRagService.query('Why is the sky blue?');
-      expect(res.grounded).toBe(true);
-      expect(res.answer).toContain('Rayleigh scattering');
-      expect(res.answer).toContain('wavelengths');
+      expect(res.grounded).toBe(false);
+      expect(res.answer).toContain('only track official platform operations');
     });
 
-    it('Query 6: "Give me a web development roadmap." returns phased curriculum', () => {
+    it('Query 6: "Give me a web development roadmap." politely declines general roadmaps', () => {
       const res = publicRagService.query('Give me a learning roadmap for web development');
-      expect(res.grounded).toBe(true);
-      expect(res.answer).toContain('Phase 1: Web Fundamentals');
-      expect(res.answer).toContain('React');
-      expect(res.answer).toContain('Node.js');
+      expect(res.grounded).toBe(false);
+      expect(res.answer).toContain('only track official platform operations');
     });
 
     it('Query 7: "Tell me about UpToSkills internships." returns grounded official details', () => {
@@ -236,11 +185,10 @@ describe('PHASE 1 & 2 — AI ASSISTANT CONVERSATIONAL INTELLIGENCE & REALITY CHE
       expect(res.citations.some(c => c.sourceUrl.includes('intern-with-uptoskills'))).toBe(true);
     });
 
-    it('Query 9: "Search the web for current opportunities." provides authentic search URLs', () => {
+    it('Query 9: "Search the web for current opportunities." declines off-platform web search', () => {
       const res = publicRagService.query('Search the web for current opportunities.');
-      expect(res.grounded).toBe(true);
-      expect(res.citations.length).toBeGreaterThan(0);
-      expect(res.citations.some(c => c.sourceUrl.includes('duckduckgo.com') || c.sourceUrl.includes('uptoskills.com'))).toBe(true);
+      expect(res.grounded).toBe(false);
+      expect(res.answer).toContain('only track official platform operations');
     });
 
     it('Query 10: "What is the internal leave approval policy?" retrieves Interns OS leave guidelines', () => {
