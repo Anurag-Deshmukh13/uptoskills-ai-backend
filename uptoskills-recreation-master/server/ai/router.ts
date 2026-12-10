@@ -67,7 +67,7 @@ export class AIRouter {
   constructor(providers: ProviderAdapter[] = createDefaultProviders(), options: AIRouterOptions = {}) {
     this.providers = providers;
     this.maxRetriesPerProvider = Math.min(Math.max(options.maxRetriesPerProvider ?? 1, 0), 2);
-    this.maxTotalAttempts = Math.min(Math.max(options.maxTotalAttempts ?? 6, 1), 10);
+    this.maxTotalAttempts = Math.min(Math.max(options.maxTotalAttempts ?? 8, 1), 10);
     this.retryDelayMs = Math.max(options.retryDelayMs ?? 250, 0);
 
     for (const provider of providers) {
@@ -207,6 +207,9 @@ export class AIRouter {
           return { ok: true, result, attempts };
         } catch (error) {
           const providerError = toProviderError(provider.config.id, error);
+          console.error(
+            `[AI Provider Error] ${provider.config.id}: ${providerError.message}`
+          );
           stats.failureCount += 1;
           stats.lastErrorCode = providerError.code;
           stats.lastErrorAt = new Date().toISOString();

@@ -295,6 +295,7 @@ interface OpenAICompatibleOptions {
   endpoint: string;
   model: string;
   apiKey: string;
+  freeTier?: boolean;
   extraHeaders?: Record<string, string>;
 }
 
@@ -315,7 +316,7 @@ class OpenAICompatibleProvider implements ProviderAdapter {
       name: options.name,
       model: options.model,
       mode: 'cloud',
-      freeTier: true,
+      freeTier: options.freeTier ?? true,
       capabilities: {
         streaming: false,
         structuredOutput: false,
@@ -435,6 +436,82 @@ export function createOpenRouterProvider(env: NodeJS.ProcessEnv = process.env): 
     }
   }, configError);
 }
+
+
+export function createOpenRouterProviders(
+  env: NodeJS.ProcessEnv = process.env
+): ProviderAdapter[] {
+  const apiKey = (env.OPENROUTER_API_KEY || '').trim();
+  const baseUrl = (env.OPENROUTER_BASE_URL || '').trim().replace(/\/+$/, '');
+
+  let sharedConfigError: string | null = null;
+
+  if (!apiKey) {
+    sharedConfigError = 'OPENROUTER_API_KEY is not configured.';
+  } else if (!baseUrl) {
+    sharedConfigError = 'OPENROUTER_BASE_URL is not configured.';
+  } else {
+    try {
+      const parsed = new URL(baseUrl);
+
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        sharedConfigError = 'OPENROUTER_BASE_URL must use HTTP or HTTPS.';
+      }
+    } catch {
+      sharedConfigError = 'OPENROUTER_BASE_URL is not a valid URL.';
+    }
+  }
+
+  const endpoint = baseUrl.endsWith('/chat/completions')
+    ? baseUrl
+    : `${baseUrl}/chat/completions`;
+
+  const slots = [
+  {
+    number: 4,
+    id: 'openrouter_nemotron',
+    name: 'OpenRouter - Nemotron'
+  }
+];
+
+  return slots.map(slot => {
+    const providerType = (
+      env[`RAG_LLM_${slot.number}_PROVIDER`] || ''
+    ).trim();
+
+    const model = (
+      env[`RAG_LLM_${slot.number}_MODEL`] || ''
+    ).trim();
+
+    let configError = sharedConfigError;
+
+    if (!configError && providerType !== 'openai_compatible') {
+      configError = `RAG_LLM_${slot.number}_PROVIDER must be openai_compatible.`;
+    }
+
+    if (!configError && !model) {
+      configError = `RAG_LLM_${slot.number}_MODEL is not configured.`;
+    }
+
+    if (!configError && !model.endsWith(':free')) {
+      configError = `RAG_LLM_${slot.number}_MODEL must use a :free model to preserve the zero-cost policy.`;
+    }
+
+    return new OpenAICompatibleProvider({
+      id: slot.id,
+      name: slot.name,
+      endpoint,
+      model,
+      apiKey,
+      freeTier: model.endsWith(':free'),
+      extraHeaders: {
+        'HTTP-Referer': env.PUBLIC_APP_URL || 'https://uptoskills-recreation.vercel.app',
+        'X-Title': 'UpToSkills AI'
+      }
+    }, configError);
+  });
+}
+
 
 // ---------------------------------------------------------------------------
 // Zhipu GLM (OpenAI-compatible)
@@ -591,14 +668,9 @@ export class OllamaProvider implements ProviderAdapter {
   }
 }
 
+
 export function createDefaultProviders(env: NodeJS.ProcessEnv = process.env): ProviderAdapter[] {
-  const providers: ProviderAdapter[] = [
-    createGlmProvider(env),
-    new GeminiProvider(env),
-    createGroqProvider(env),
-    createOpenRouterProvider(env),
-    new OllamaProvider(env)
-  ];
+  const providers: ProviderAdapter[] = createOpenRouterProviders(env);
 
   const requestedOrder = (env.AI_PROVIDER_ORDER || '')
     .split(',')
@@ -608,9 +680,16 @@ export function createDefaultProviders(env: NodeJS.ProcessEnv = process.env): Pr
   if (requestedOrder.length === 0) return providers;
 
   const rank = new Map(requestedOrder.map((id, index) => [id, index]));
+
   return [...providers].sort((a, b) => {
-    const aRank = rank.has(a.config.id) ? rank.get(a.config.id)! : Number.MAX_SAFE_INTEGER;
-    const bRank = rank.has(b.config.id) ? rank.get(b.config.id)! : Number.MAX_SAFE_INTEGER;
+    const aRank = rank.has(a.config.id)
+      ? rank.get(a.config.id)!
+      : Number.MAX_SAFE_INTEGER;
+
+    const bRank = rank.has(b.config.id)
+      ? rank.get(b.config.id)!
+      : Number.MAX_SAFE_INTEGER;
+
     return aRank - bRank;
   });
 }

@@ -198,3 +198,101 @@ VALUES
     ('comp-02', 'Evil Trust CTF Security Challenge', 'CTF', 'Online', 'Oct 24, 2026', false),
     ('comp-03', 'Startupthon 2.0 Venture Pitch', 'Coding', 'Hybrid', 'Jan 10, 2027', false)
 ON CONFLICT (id) DO NOTHING;
+
+
+-- 10. Conversation Management
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    user_id VARCHAR(64) NOT NULL
+        REFERENCES users(id) ON DELETE CASCADE,
+
+    title VARCHAR(200),
+
+    assistant_type VARCHAR(20) NOT NULL
+        CHECK (assistant_type IN ('public', 'interns_os')),
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    conversation_id UUID NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+
+    role VARCHAR(20) NOT NULL
+        CHECK (role IN ('user', 'assistant')),
+
+    content TEXT NOT NULL,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
+    ON conversations(user_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
+    ON messages(conversation_id, created_at ASC, id ASC);
+
+
+-- 14. AI Assistant Message Feedback
+CREATE TABLE IF NOT EXISTS message_feedback (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    message_id UUID NOT NULL
+        REFERENCES messages(id) ON DELETE CASCADE,
+
+    user_id VARCHAR(64) NOT NULL
+        REFERENCES users(id) ON DELETE CASCADE,
+
+    rating SMALLINT NOT NULL
+        CHECK (rating BETWEEN 1 AND 5),
+
+    comment VARCHAR(1000),
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_message_feedback_user_message
+        UNIQUE (message_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_feedback_user
+    ON message_feedback(user_id);
+
+CREATE INDEX IF NOT EXISTS idx_message_feedback_message
+    ON message_feedback(message_id);
+
+-- 15. Knowledge Contributions (Pending Review)
+CREATE TABLE IF NOT EXISTS knowledge_contributions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+
+    user_id VARCHAR(64) NOT NULL
+        REFERENCES users(id) ON DELETE CASCADE,
+
+    category VARCHAR(120) NOT NULL,
+    suggestion TEXT NOT NULL,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected')),
+
+    reviewer_id VARCHAR(64)
+        REFERENCES users(id) ON DELETE SET NULL,
+
+    review_note VARCHAR(1000),
+    reviewed_at TIMESTAMPTZ,
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_contributions_status
+    ON knowledge_contributions(status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_contributions_user
+    ON knowledge_contributions(user_id);

@@ -81,6 +81,9 @@ const globalLimiter = new RateLimiter();
 const authLimiter = new RateLimiter();
 const aiLimiter = new RateLimiter();
 
+// Keep production authentication limits strict while isolating integration tests.
+const AUTH_RATE_LIMIT = process.env.NODE_ENV === 'test' ? 1000 : 20;
+
 function sendJson(
   res: http.ServerResponse,
   statusCode: number,
@@ -123,6 +126,23 @@ async function resolveSession(rawToken: string): Promise<any | null> {
       [rawToken]
     );
     if (legacyRows?.length) session = legacyRows[0];
+  }
+
+    // Normalize PostgreSQL snake_case fields to the backend's camelCase format.
+  if (session && !session.userId && session.user_id) {
+    const {
+      user_id,
+      intern_id,
+      expires_at,
+      ...rest
+    } = session;
+
+    session = {
+      ...rest,
+      userId: user_id,
+      internId: intern_id,
+      expiresAt: expires_at
+    };
   }
 
   const expiry = session?.expiresAt ?? session?.expires_at;
@@ -285,6 +305,623 @@ export function createServer(options: ServerOptions = {}): http.Server {
         });
       }
 
+
+      // Conversation Management: list the user's conversations
+      if (pathname === '/api/conversations' && method === 'GET') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Validate pagination parameters
+        const limitParam = parsedUrl.searchParams.get('limit');
+        const offsetParam = parsedUrl.searchParams.get('offset');
+
+        const limit = limitParam === null ? 20 : Number(limitParam);
+        const offset = offsetParam === null ? 0 : Number(offsetParam);
+
+        if (
+          !Number.isInteger(limit) ||
+          limit < 1 ||
+          limit > 100 ||
+          !Number.isInteger(offset) ||
+          offset < 0
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invalid pagination parameters. Limit must be 1-100 and offset must be 0 or greater.'
+          });
+        }
+
+        // 3. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 4. Retrieve only this user's conversations
+        const result = await pool.query(
+          `SELECT id, user_id, assistant_type, title, created_at, updated_at
+           FROM conversations
+           WHERE user_id = $1
+           ORDER BY updated_at DESC, id DESC
+           LIMIT $2 OFFSET $3`,
+          [session.userId, limit + 1, offset]
+        );
+
+        const hasMore = result.rows.length > limit;
+        const conversations = result.rows.slice(0, limit);
+
+        return sendJson(res, 200, {
+          success: true,
+          conversations,
+          pagination: {
+            limit,
+            offset,
+            hasMore,
+            nextOffset: hasMore ? offset + limit : null
+          }
+        });
+      }
+
+
+      // Conversation Management: create a persisted conversation
+      if (pathname === '/api/conversations' && method === 'POST') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Validate the request body
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        const assistantType = body.assistantType;
+
+        if (assistantType !== 'public' && assistantType !== 'interns_os') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'assistantType must be "public" or "interns_os".'
+          });
+        }
+
+        // 3. Interns OS is restricted to authorized roles
+        if (
+          assistantType === 'interns_os' &&
+          !['intern', 'team_lead', 'admin'].includes(session.role)
+        ) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'You are not authorized to use Interns OS.'
+          });
+        }
+
+        // 4. Ensure PostgreSQL is available
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 5. Create the conversation
+        const result = await pool.query(
+          `INSERT INTO conversations (user_id, assistant_type)
+           VALUES ($1, $2)
+           RETURNING id, user_id, assistant_type, title, created_at, updated_at`,
+          [session.userId, assistantType]
+        );
+
+        const conversation = result.rows[0];
+
+        return sendJson(res, 201, {
+          success: true,
+          message: 'Conversation created successfully.',
+          conversation
+        });
+      }
+
+
+      // Conversation Management: retrieve a single conversation
+      const conversationRouteMatch = pathname.match(
+        /^\/api\/conversations\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+      );
+
+      if (conversationRouteMatch && method === 'GET') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        const conversationId = conversationRouteMatch[1];
+
+        // 2. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 3. Retrieve only a conversation owned by this user
+        const result = await pool.query(
+          `SELECT id, user_id, assistant_type, title, created_at, updated_at
+           FROM conversations
+           WHERE id = $1 AND user_id = $2`,
+          [conversationId, session.userId]
+        );
+
+        if (result.rowCount === 0) {
+          return sendJson(res, 404, {
+            success: false,
+            error: 'Conversation not found.'
+          });
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          conversation: result.rows[0]
+        });
+      }
+
+
+      // Conversation Management: reset a conversation
+      const resetRouteMatch = pathname.match(
+        /^\/api\/conversations\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reset$/i
+      );
+
+      if (resetRouteMatch && method === 'POST') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        const conversationId = resetRouteMatch[1];
+
+        // 2. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 3. Delete messages and update conversation atomically
+        const client = await pool.connect();
+
+        try {
+          await client.query('BEGIN');
+
+          const ownershipResult = await client.query(
+            `SELECT id
+             FROM conversations
+             WHERE id = $1 AND user_id = $2
+             FOR UPDATE`,
+            [conversationId, session.userId]
+          );
+
+          if (ownershipResult.rowCount === 0) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Conversation not found.'
+            });
+          }
+
+          const deleteResult = await client.query(
+            `DELETE FROM messages
+             WHERE conversation_id = $1`,
+            [conversationId]
+          );
+
+          await client.query(
+            `UPDATE conversations
+             SET updated_at = NOW()
+             WHERE id = $1`,
+            [conversationId]
+          );
+
+          await client.query('COMMIT');
+
+          return sendJson(res, 200, {
+            success: true,
+            message: 'Conversation reset successfully.',
+            conversationId,
+            deletedMessages: deleteResult.rowCount
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+
+
+      // Conversation Management: save a user message
+      const messageRouteMatch = pathname.match(
+        /^\/api\/conversations\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/messages$/i
+      );
+
+      if (messageRouteMatch && method === 'POST') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Validate the conversation ID and request body
+        const conversationId = messageRouteMatch[1];
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        if (body.role !== 'user') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Only user messages can be submitted through this endpoint.'
+          });
+        }
+
+        if (typeof body.content !== 'string') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Message content must be a string.'
+          });
+        }
+
+        const content = body.content.trim();
+
+        if (!content || content.length > 6000) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Message content must contain between 1 and 6000 characters.'
+          });
+        }
+
+        // 3. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 4. Save the message and update the conversation atomically
+        const client = await pool.connect();
+
+        try {
+          await client.query('BEGIN');
+
+          // Verify that this conversation belongs to the logged-in user
+          const ownershipResult = await client.query(
+            `SELECT id
+             FROM conversations
+             WHERE id = $1 AND user_id = $2
+             FOR UPDATE`,
+            [conversationId, session.userId]
+          );
+
+          if (ownershipResult.rowCount === 0) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Conversation not found.'
+            });
+          }
+
+          // Insert the user message
+          const messageResult = await client.query(
+            `INSERT INTO messages (conversation_id, role, content)
+             VALUES ($1, $2, $3)
+             RETURNING id, conversation_id, role, content, created_at`,
+            [conversationId, 'user', content]
+          );
+
+          // Update conversation activity timestamp
+          await client.query(
+            `UPDATE conversations
+             SET updated_at = NOW()
+             WHERE id = $1`,
+            [conversationId]
+          );
+
+          await client.query('COMMIT');
+
+          return sendJson(res, 201, {
+            success: true,
+            message: 'Message saved successfully.',
+            data: messageResult.rows[0]
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+
+
+      // Conversation Management: retrieve conversation messages
+      if (messageRouteMatch && method === 'GET') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        const conversationId = messageRouteMatch[1];
+
+        // 2. Validate pagination parameters
+        const limitParam = parsedUrl.searchParams.get('limit');
+        const offsetParam = parsedUrl.searchParams.get('offset');
+
+        const limit = limitParam === null ? 50 : Number(limitParam);
+        const offset = offsetParam === null ? 0 : Number(offsetParam);
+
+        if (
+          !Number.isInteger(limit) ||
+          limit < 1 ||
+          limit > 100 ||
+          !Number.isInteger(offset) ||
+          offset < 0
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invalid pagination parameters. Limit must be 1-100 and offset must be 0 or greater.'
+          });
+        }
+
+        // 3. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        // 4. Verify conversation ownership
+        const ownershipResult = await pool.query(
+          `SELECT id
+           FROM conversations
+           WHERE id = $1 AND user_id = $2`,
+          [conversationId, session.userId]
+        );
+
+        if (ownershipResult.rowCount === 0) {
+          return sendJson(res, 404, {
+            success: false,
+            error: 'Conversation not found.'
+          });
+        }
+        // 5. Retrieve the newest messages first
+        const messagesResult = await pool.query(
+          `SELECT id, conversation_id, role, content, created_at
+           FROM messages
+           WHERE conversation_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT $2 OFFSET $3`,
+          [conversationId, limit + 1, offset]
+        );
+
+        const hasMore = messagesResult.rows.length > limit;
+
+        // Reverse the selected messages for chronological display
+        const messages = messagesResult.rows
+          .slice(0, limit)
+          .reverse();
+
+        return sendJson(res, 200, {
+          success: true,
+          conversationId,
+          messages,
+          pagination: {
+            limit,
+            offset,
+            hasMore,
+            nextOffset: hasMore ? offset + limit : null
+          }
+        });
+      }
+
+      // Message Feedback: submit or update feedback for an assistant response
+      const feedbackRouteMatch = pathname.match(
+        /^\/api\/messages\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/feedback$/i
+      );
+
+      if (feedbackRouteMatch && method === 'POST') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Validate the feedback
+        const messageId = feedbackRouteMatch[1];
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        if (
+          typeof body.rating !== 'number' ||
+          !Number.isInteger(body.rating) ||
+          body.rating < 1 ||
+          body.rating > 5
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Rating must be an integer between 1 and 5.'
+          });
+        }
+
+        if (
+          body.comment !== undefined &&
+          body.comment !== null &&
+          typeof body.comment !== 'string'
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Feedback comment must be a string.'
+          });
+        }
+
+        const comment =
+          typeof body.comment === 'string' ? body.comment.trim() || null : null;
+
+        if (comment && comment.length > 1000) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Feedback comment cannot exceed 1000 characters.'
+          });
+        }
+
+        // 3. Check PostgreSQL availability
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Feedback storage is currently unavailable.'
+          });
+        }
+
+        // 4. Save feedback only for an assistant message owned by this user
+        const result = await pool.query(
+          `INSERT INTO message_feedback (message_id, user_id, rating, comment)
+          SELECT m.id, $2::varchar(64), $3, $4
+          FROM messages m
+          INNER JOIN conversations c ON c.id = m.conversation_id
+          WHERE m.id = $1
+            AND m.role = 'assistant'
+            AND c.user_id = $2::varchar(64)
+          ON CONFLICT (message_id, user_id)
+          DO UPDATE SET
+            rating = EXCLUDED.rating,
+            comment = EXCLUDED.comment,
+            updated_at = NOW()
+          RETURNING id, message_id, rating, comment, created_at, updated_at`,
+          [messageId, session.userId, body.rating, comment]
+        );
+
+        if (result.rowCount === 0) {
+          return sendJson(res, 404, {
+            success: false,
+            error: 'Assistant message not found.'
+          });
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          message: 'Feedback submitted successfully.',
+          feedback: result.rows[0]
+        });
+      }
+
       // 2. AI Gateway: provider-independent status (no secrets ever returned)
       if ((pathname === '/api/ai/status' || pathname === '/api/ai/providers') && method === 'GET') {
         const providers = aiRouter.listStatus();
@@ -293,7 +930,11 @@ export function createServer(options: ServerOptions = {}): http.Server {
           success: true,
           mode: configured.length > 0 ? 'live-llm' : 'local-verified',
           configuredProviders: configured.length,
-          providers,
+          providers: configured.map(provider => ({
+            name: provider.name,
+            model: provider.model,
+            configured: true
+          })),
           zeroCostPolicy: 'Only free-tier or local providers are enabled. OpenRouter usage is restricted to :free models.',
           note: 'Provider credentials remain server-side. This endpoint never returns API keys.'
         });
@@ -320,17 +961,39 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        let session: any = null;
-        if (assistant === 'interns_os') {
+                // Optional conversation ID for authenticated chat persistence
+        const conversationId = body.conversationId;
+
+        if (
+          conversationId !== undefined &&
+          (
+            typeof conversationId !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId)
+          )
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'conversationId must be a valid UUID.',
+            code: 'invalid_conversation_id'
+          });
+        }
+
+                let session: any = null;
+
+        // Authentication is required for Interns OS or persisted conversations.
+        if (assistant === 'interns_os' || conversationId !== undefined) {
           const token = authToken(req);
+
           if (!token) {
             return sendJson(res, 401, {
               success: false,
-              error: 'Interns OS AI requires an authenticated intern session.',
+              error: 'Authentication is required for this request.',
               code: 'authentication_required'
             });
           }
+
           session = await resolveSession(token);
+
           if (!session) {
             return sendJson(res, 401, {
               success: false,
@@ -338,7 +1001,12 @@ export function createServer(options: ServerOptions = {}): http.Server {
               code: 'invalid_session'
             });
           }
-          if (!['intern', 'team_lead', 'admin'].includes(String(session.role))) {
+
+          // Interns OS has an additional role requirement.
+          if (
+            assistant === 'interns_os' &&
+            !['intern', 'team_lead', 'admin'].includes(String(session.role))
+          ) {
             return sendJson(res, 403, {
               success: false,
               error: 'This session is not authorized to use the Interns OS assistant.',
@@ -347,7 +1015,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
           }
         }
 
-        const messages = normalizeChatMessages(body.messages);
+        let messages = normalizeChatMessages(body.messages);
         const evidence = normalizeEvidence(body.evidence);
 
         if (assistant === 'interns_os' && evidence.length === 0) {
@@ -356,6 +1024,67 @@ export function createServer(options: ServerOptions = {}): http.Server {
             error: 'The Interns OS assistant only answers from retrieved intern handbook evidence.',
             code: 'evidence_required'
           });
+        }
+
+        let conversationPool: any = null;
+        let currentUserMessage: { role: 'user' | 'assistant'; content: string } | null = null;
+        let assistantMessageId: string | null = null;
+
+        // Verify ownership and assistant type for persisted conversations.
+        if (conversationId !== undefined) {
+          const pool = postgresService.getPool();
+          conversationPool = pool;
+
+          if (!pool) {
+            return sendJson(res, 503, {
+              success: false,
+              error: 'Conversation storage is currently unavailable.',
+              code: 'database_unavailable'
+            });
+          }
+
+          const conversationResult = await pool.query(
+            `SELECT id
+             FROM conversations
+             WHERE id = $1
+               AND user_id = $2
+               AND assistant_type = $3`,
+            [conversationId, session.userId, assistant]
+          );
+
+          if (conversationResult.rows.length === 0) {
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Conversation not found or you do not have access to it.',
+              code: 'conversation_not_found'
+            });
+          }
+
+          // Load recent conversation history from PostgreSQL.
+          const historyResult = await pool.query(
+            `SELECT role, content
+             FROM messages
+             WHERE conversation_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT 6`,
+            [conversationId]
+          );
+
+          // Reverse the results to restore chronological order.
+          const storedHistory = historyResult.rows.reverse().map((row: any) => ({
+            role: row.role as 'user' | 'assistant',
+            content: String(row.content).slice(-3000)
+          }));
+
+          // Keep only the latest user prompt from the client.
+          // Previous client-supplied history is not trusted.
+          currentUserMessage = messages[messages.length - 1];
+
+          messages = [
+            ...storedHistory,
+            currentUserMessage
+          ];
+
         }
 
         const outcome = await aiRouter.chat({
@@ -375,10 +1104,77 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
+                // Persist both messages after a successful AI response.
+        if (
+          conversationId !== undefined &&
+          conversationPool &&
+          currentUserMessage
+        ) {
+          const client = await conversationPool.connect();
+
+          try {
+            await client.query('BEGIN');
+
+            // Recheck ownership before saving.
+            const ownershipCheck = await client.query(
+              `SELECT id
+               FROM conversations
+               WHERE id = $1
+                 AND user_id = $2
+                 AND assistant_type = $3
+               FOR UPDATE`,
+              [conversationId, session.userId, assistant]
+            );
+
+            if (ownershipCheck.rows.length === 0) {
+              await client.query('ROLLBACK');
+
+              return sendJson(res, 404, {
+                success: false,
+                error: 'Conversation not found or you do not have access to it.',
+                code: 'conversation_not_found'
+              });
+            }
+
+            // Save the user's message.
+            await client.query(
+              `INSERT INTO messages (conversation_id, role, content, created_at)
+               VALUES ($1, 'user', $2, clock_timestamp())`,
+              [conversationId, currentUserMessage.content]
+            );
+
+            // Save the assistant's response and capture its database ID.
+            const assistantMessageResult = await client.query(
+              `INSERT INTO messages (conversation_id, role, content, created_at)
+              VALUES ($1, 'assistant', $2, clock_timestamp())
+              RETURNING id`,
+              [conversationId, outcome.result.text]
+            );
+
+            assistantMessageId = assistantMessageResult.rows[0].id;
+
+            // Update the conversation's activity timestamp.
+            await client.query(
+              `UPDATE conversations
+               SET updated_at = NOW()
+               WHERE id = $1`,
+              [conversationId]
+            );
+
+            await client.query('COMMIT');
+          } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+          } finally {
+            client.release();
+          }
+        }
+
         return sendJson(res, 200, {
           success: true,
           assistant,
           answer: outcome.result.text,
+          messageId: assistantMessageId,
           provider: {
             id: outcome.result.providerId,
             name: outcome.result.providerName,
@@ -396,7 +1192,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 4. Auth: Register
       if (pathname === '/api/auth/register' && method === 'POST') {
-        const authLimit = authLimiter.check(`auth:${ip}`, 20, 60_000);
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
         if (!authLimit.allowed) {
           return sendJson(res, 429, {
             success: false,
@@ -474,7 +1270,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 5. Auth: Login
       if (pathname === '/api/auth/login' && method === 'POST') {
-        const authLimit = authLimiter.check(`auth:${ip}`, 20, 60_000);
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
         if (!authLimit.allowed) {
           return sendJson(res, 429, {
             success: false,
@@ -551,7 +1347,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
           [tokenHash, session.userId, session.role, session.name, session.email, session.avatar, session.internId, session.expiresAt]
         );
 
-        return sendJson(res, 200, { success: true, session: sessionForClient(session, rawToken) }, {
+        return sendJson(res, 200, { success: true, session: sessionForClient(session) }, {
           'Set-Cookie': buildSessionCookie(rawToken, SESSION_TTL_MS / 1000)
         });
       }
@@ -566,7 +1362,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
         if (!session) {
           return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
         }
-        return sendJson(res, 200, { success: true, user: sessionForClient(session, token) });
+        return sendJson(res, 200, { success: true, user: sessionForClient(session) });
       }
 
       // 7. Auth: Logout
@@ -589,7 +1385,15 @@ export function createServer(options: ServerOptions = {}): http.Server {
         const session = await resolveSession(token);
         if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
 
+        if (!['intern', 'admin'].includes(String(session.role))) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'You are not authorized to view tasks.'
+          });
+        }
+
         const sessionInternId = session.internId ?? session.intern_id;
+
         const storedTasks = session.role === 'admin'
           ? await postgresService.query('SELECT * FROM tasks')
           : sessionInternId
@@ -660,7 +1464,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 10. Auth: forgot password (generic response, no account enumeration)
       if (pathname === '/api/auth/forgot-password' && method === 'POST') {
-        const authLimit = authLimiter.check(`auth:${ip}`, 20, 60_000);
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
         if (!authLimit.allowed) {
           return sendJson(res, 429, { success: false, error: 'Too many authentication attempts. Please retry shortly.', code: 'rate_limited' }, { 'Retry-After': String(authLimit.retryAfterSeconds) });
         }
@@ -670,6 +1474,13 @@ export function createServer(options: ServerOptions = {}): http.Server {
           return sendJson(res, 400, { success: false, error: 'A valid email address is required.' });
         }
         const cleanEmail = normalizeEmail(body.email);
+
+        if (process.env.NODE_ENV === 'production') {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Password recovery is temporarily unavailable. Please contact support.'
+          });
+        }
 
         let userId: string | null = null;
         const pgRows = await postgresService.query('SELECT id FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
@@ -712,54 +1523,180 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 11. Auth: reset password
       if (pathname === '/api/auth/reset-password' && method === 'POST') {
-        const authLimit = authLimiter.check(`auth:${ip}`, 20, 60_000);
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
+
         if (!authLimit.allowed) {
-          return sendJson(res, 429, { success: false, error: 'Too many authentication attempts. Please retry shortly.', code: 'rate_limited' }, { 'Retry-After': String(authLimit.retryAfterSeconds) });
+          return sendJson(res, 429, {
+            success: false,
+            error: 'Too many authentication attempts. Please retry shortly.',
+            code: 'rate_limited'
+          }, {
+            'Retry-After': String(authLimit.retryAfterSeconds)
+          });
         }
 
         const body = await readJsonBody(req) as Record<string, unknown>;
         const token = typeof body.token === 'string' ? body.token.trim() : '';
         const password = typeof body.password === 'string' ? body.password : '';
-        if (!token) return sendJson(res, 400, { success: false, error: 'A reset token is required.' });
+
+        if (!token) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A reset token is required.'
+          });
+        }
+
         if (password.length < 6 || password.length > 200) {
-          return sendJson(res, 400, { success: false, error: 'Password must be between 6 and 200 characters long.' });
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Password must be between 6 and 200 characters long.'
+          });
         }
 
         const tokenHash = hashSessionToken(token);
-        let record: any = state.passwordResetTokens.get(tokenHash);
-        if (!record) {
-          const rows = await postgresService.query('SELECT * FROM password_reset_tokens WHERE token = $1', [tokenHash]);
-          if (rows?.length) record = rows[0];
-        }
-        // Backward compatibility for raw-token storage.
-        if (!record) {
-          const rows = await postgresService.query('SELECT * FROM password_reset_tokens WHERE token = $1', [token]);
-          if (rows?.length) record = rows[0];
-        }
-
-        const expiresAt = record?.expiresAt ?? record?.expires_at;
-        if (!record || record.used || record.used_at || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now()) {
-          return sendJson(res, 400, { success: false, error: 'This password reset link is invalid or has expired.' });
-        }
-
-        const userId = String(record.userId ?? record.user_id);
         const newHash = hashPassword(password);
+        const pool = postgresService.getPool();
 
+        if (!pool) {
+          // In-memory reset is permitted only outside production.
+          if (process.env.NODE_ENV === 'production') {
+            return sendJson(res, 503, {
+              success: false,
+              error: 'Password reset is temporarily unavailable.'
+            });
+          }
+
+          const record = state.passwordResetTokens.get(tokenHash);
+
+          const expiresAt = record?.expiresAt ?? record?.expires_at;
+
+          if (
+            !record ||
+            record.used ||
+            record.used_at ||
+            !Number.isFinite(Date.parse(expiresAt)) ||
+            Date.parse(expiresAt) <= Date.now()
+          ) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'This password reset link is invalid or has expired.'
+            });
+          }
+
+          const userId = String(record.userId ?? record.user_id);
+          const memoryUser = state.users.get(userId);
+
+          if (!memoryUser) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'This password reset link is invalid or has expired.'
+            });
+          }
+
+          // Consume synchronously so another request cannot reuse the token.
+          state.passwordResetTokens.delete(tokenHash);
+
+          if (record.token) {
+            state.passwordResetTokens.delete(String(record.token));
+          }
+
+          state.users.set(userId, {
+            ...memoryUser,
+            passwordHash: newHash
+          });
+
+          for (const [key, session] of state.sessions.entries()) {
+            if (session.userId === userId) {
+              state.sessions.delete(key);
+            }
+          }
+
+          return sendJson(res, 200, {
+            success: true,
+            message: 'Password has been reset successfully.'
+          });
+        }
+        const client = await pool.connect();
+
+        let userId: string | undefined;
+        let storedToken: string | undefined;
+
+        try {
+          await client.query('BEGIN');
+
+          // Lock the reset-token row so concurrent requests cannot consume it.
+          const tokenResult = await client.query(
+            `SELECT token, user_id
+             FROM password_reset_tokens
+             WHERE (token = $1 OR token = $2)
+               AND used_at IS NULL
+               AND expires_at > NOW()
+             FOR UPDATE`,
+            [tokenHash, token]
+          );
+
+          if (tokenResult.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 400, {
+              success: false,
+              error: 'This password reset link is invalid or has expired.'
+            });
+          }
+
+          storedToken = String(tokenResult.rows[0].token);
+          userId = String(tokenResult.rows[0].user_id);
+
+          await client.query(
+            `UPDATE users
+             SET password_hash = $1, updated_at = NOW()
+             WHERE id = $2`,
+            [newHash, userId]
+          );
+
+          // Consume the reset token and revoke all existing sessions.
+          await client.query(
+            'DELETE FROM password_reset_tokens WHERE token = $1 OR token = $2',
+            [tokenHash, token]
+          );
+
+          await client.query(
+            'DELETE FROM sessions WHERE user_id = $1',
+            [userId]
+          );
+
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+
+        // Update in-memory state only after the database transaction succeeds.
         const memoryUser = state.users.get(userId);
-        if (memoryUser) state.users.set(userId, { ...memoryUser, passwordHash: newHash });
-        await postgresService.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [newHash, userId]);
+        if (memoryUser) {
+          state.users.set(userId, {
+            ...memoryUser,
+            passwordHash: newHash
+          });
+        }
 
         state.passwordResetTokens.delete(tokenHash);
-        if (record.token) state.passwordResetTokens.delete(String(record.token));
-        await postgresService.query('DELETE FROM password_reset_tokens WHERE token = $1 OR token = $2', [tokenHash, token]);
-
-        // Revoke all sessions for the user.
-        for (const [key, session] of state.sessions.entries()) {
-          if (session.userId === userId) state.sessions.delete(key);
+        if (storedToken) {
+          state.passwordResetTokens.delete(storedToken);
         }
-        await postgresService.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
 
-        return sendJson(res, 200, { success: true, message: 'Password has been reset successfully.' });
+        for (const [key, session] of state.sessions.entries()) {
+          if (session.userId === userId) {
+            state.sessions.delete(key);
+          }
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          message: 'Password has been reset successfully.'
+        });
       }
 
       // 12. Auth: verify email
@@ -915,14 +1852,592 @@ export function createServer(options: ServerOptions = {}): http.Server {
         return sendJson(res, 201, { success: true, application });
       }
 
+      // Knowledge Contribution Submission
+      if (pathname === '/api/interns/suggestions' && method === 'POST') {
+        // 1. Authenticate the user
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Restrict submissions to interns and administrators
+        if (!['intern', 'admin'].includes(String(session.role))) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Only interns and administrators can submit knowledge contributions.'
+          });
+        }
+
+        // 3. Validate the submitted contribution
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        const category =
+          typeof body.category === 'string'
+            ? cleanString(body.category, 120, 1)
+            : null;
+
+        const suggestion =
+          typeof body.suggestion === 'string'
+            ? body.suggestion.trim()
+            : '';
+
+        if (!category) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A valid contribution category is required.'
+          });
+        }
+
+        if (!suggestion) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A suggestion is required.'
+          });
+        }
+
+        if (suggestion.length > 4000) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Suggestion cannot exceed 4000 characters.'
+          });
+        }
+
+        // 4. Save the contribution as pending
+        const rows = await postgresService.query(
+          `INSERT INTO knowledge_contributions
+            (user_id, category, suggestion)
+          VALUES ($1, $2, $3)
+          RETURNING id, category, suggestion, status, created_at`,
+          [session.userId, category, suggestion]
+        );
+
+        if (!rows || rows.length === 0) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Could not save the knowledge contribution.'
+          });
+        }
+
+        // 5. Return the submitted contribution
+        return sendJson(res, 201, {
+          success: true,
+          contribution: rows[0]
+        });
+      }
+
+
+      // Admin: List knowledge contributions for review
+      if (pathname === '/api/admin/knowledge-contributions' && method === 'GET') {
+        // 1. Authenticate the administrator
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        // 2. Only administrators may review contributions
+        if (session.role !== 'admin') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Administrator access required.'
+          });
+        }
+
+        // 3. Require PostgreSQL
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Knowledge contribution storage is unavailable.'
+          });
+        }
+
+        // 4. Validate filters and pagination
+        const requestUrl = new URL(req.url || '/', 'http://localhost');
+        const requestedStatus = requestUrl.searchParams.get('status') || 'pending';
+        const allowedStatuses = ['pending', 'approved', 'rejected', 'all'];
+
+        if (!allowedStatuses.includes(requestedStatus)) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invalid status filter.'
+          });
+        }
+
+        const rawLimit = Number(requestUrl.searchParams.get('limit') || 50);
+        const rawOffset = Number(requestUrl.searchParams.get('offset') || 0);
+
+        if (
+          !Number.isInteger(rawLimit) ||
+          rawLimit < 1 ||
+          rawLimit > 100 ||
+          !Number.isInteger(rawOffset) ||
+          rawOffset < 0
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invalid pagination parameters.'
+          });
+        }
+
+        // 5. Retrieve contributions, newest first
+        const filterSql =
+          requestedStatus === 'all' ? '' : 'WHERE status = $1';
+
+        const queryParams =
+          requestedStatus === 'all'
+            ? [rawLimit, rawOffset]
+            : [requestedStatus, rawLimit, rawOffset];
+
+        const limitPosition = requestedStatus === 'all' ? '$1' : '$2';
+        const offsetPosition = requestedStatus === 'all' ? '$2' : '$3';
+
+        const contributionsResult = await pool.query(
+          `SELECT
+             id,
+             user_id,
+             category,
+             suggestion,
+             status,
+             reviewer_id,
+             review_note,
+             reviewed_at,
+             created_at,
+             updated_at
+           FROM knowledge_contributions
+           ${filterSql}
+           ORDER BY created_at DESC, id DESC
+           LIMIT ${limitPosition}
+           OFFSET ${offsetPosition}`,
+          queryParams
+        );
+
+        const countParams =
+          requestedStatus === 'all' ? [] : [requestedStatus];
+
+        const countResult = await pool.query(
+          `SELECT COUNT(*)::integer AS total
+           FROM knowledge_contributions
+           ${filterSql}`,
+          countParams
+        );
+
+        return sendJson(res, 200, {
+          success: true,
+          contributions: contributionsResult.rows,
+          pagination: {
+            limit: rawLimit,
+            offset: rawOffset,
+            total: countResult.rows[0].total
+          }
+        });
+      }
+
+
+      // Admin: Approve and promote a knowledge contribution
+      const approveContributionMatch = pathname.match(
+        /^\/api\/admin\/knowledge-contributions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/approve$/i
+      );
+
+      if (approveContributionMatch && method === 'POST') {
+        // 1. Authenticate administrator
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        if (session.role !== 'admin') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Administrator access required.'
+          });
+        }
+
+        // 2. Require PostgreSQL
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Knowledge contribution storage is unavailable.'
+          });
+        }
+
+        // 3. Validate administrator's final document details
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        const title = typeof body.title === 'string'
+          ? cleanString(body.title, 255, 1)
+          : null;
+
+        const content = typeof body.content === 'string'
+          ? body.content.trim()
+          : '';
+
+        const audience = body.audience;
+
+        if (!title) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A valid document title is required.'
+          });
+        }
+
+        if (!content || content.length > 20000) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Document content must contain 1–20000 characters.'
+          });
+        }
+
+        if (audience !== 'public' && audience !== 'interns_os') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Audience must be public or interns_os.'
+          });
+        }
+
+        let requestedCategory: string | null = null;
+
+        if (body.category !== undefined) {
+          requestedCategory = typeof body.category === 'string'
+            ? cleanString(body.category, 64, 1)
+            : null;
+
+          if (!requestedCategory) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Category must contain 1–64 characters.'
+            });
+          }
+        }
+
+        let tags: string[] = [];
+
+        if (body.tags !== undefined) {
+          if (!Array.isArray(body.tags) || body.tags.length > 20) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Tags must be an array containing at most 20 items.'
+            });
+          }
+
+          const normalizedTags = body.tags.map(tag =>
+            typeof tag === 'string' ? cleanString(tag, 64, 1) : null
+          );
+
+          if (normalizedTags.some(tag => !tag)) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Each tag must contain 1–64 characters.'
+            });
+          }
+
+          tags = normalizedTags as string[];
+        }
+
+        let sourceUrl = 'https://uptoskills.com';
+
+        if (body.sourceUrl !== undefined) {
+          if (
+            typeof body.sourceUrl !== 'string' ||
+            !isHttpUrl(body.sourceUrl, 512)
+          ) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Source URL must be a valid HTTP or HTTPS URL.'
+            });
+          }
+
+          sourceUrl = body.sourceUrl;
+        }
+
+        let reviewNote: string | null = null;
+
+        if (body.reviewNote !== undefined && body.reviewNote !== null) {
+          if (typeof body.reviewNote !== 'string' || body.reviewNote.length > 1000) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Review note must not exceed 1000 characters.'
+            });
+          }
+
+          reviewNote = body.reviewNote.trim() || null;
+        }
+
+        // 4. Lock contribution and promote it transactionally
+        const contributionId = approveContributionMatch[1];
+        const client = await pool.connect();
+
+        try {
+          await client.query('BEGIN');
+
+          const contributionResult = await client.query(
+            `SELECT id, category, status
+             FROM knowledge_contributions
+             WHERE id = $1
+             FOR UPDATE`,
+            [contributionId]
+          );
+
+          if (contributionResult.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Knowledge contribution not found.'
+            });
+          }
+
+          const contribution = contributionResult.rows[0];
+
+          if (contribution.status !== 'pending') {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 409, {
+              success: false,
+              error: 'This contribution has already been reviewed.'
+            });
+          }
+
+          const category = requestedCategory ?? contribution.category;
+
+          if (
+            typeof category !== 'string' ||
+            category.trim().length === 0 ||
+            category.length > 64
+          ) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 400, {
+              success: false,
+              error: 'The contribution category must be mapped to a value of at most 64 characters.'
+            });
+          }
+
+          // Create the approved knowledge document
+          const documentId = generateId('doc');
+
+          await client.query(
+            `INSERT INTO knowledge_documents
+              (id, title, category, audience, content, tags, source_url)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              documentId,
+              title,
+              category,
+              audience,
+              content,
+              tags,
+              sourceUrl
+            ]
+          );
+
+          // Mark the contribution approved only after document insertion
+          await client.query(
+            `UPDATE knowledge_contributions
+             SET status = 'approved',
+                 reviewer_id = $2,
+                 review_note = $3,
+                 reviewed_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [contributionId, session.userId, reviewNote]
+          );
+
+          await client.query('COMMIT');
+
+          return sendJson(res, 200, {
+            success: true,
+            message: 'Knowledge contribution approved.',
+            document: {
+              id: documentId,
+              title,
+              category,
+              audience,
+              version: 1
+            },
+            contribution: {
+              id: contributionId,
+              status: 'approved',
+              reviewerId: session.userId,
+              reviewNote
+            }
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+
+
+      // Admin: Reject a knowledge contribution
+      const rejectContributionMatch = pathname.match(
+        /^\/api\/admin\/knowledge-contributions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reject$/i
+      );
+
+      if (rejectContributionMatch && method === 'POST') {
+        // 1. Authenticate administrator
+        const token = authToken(req);
+
+        if (!token) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+        }
+
+        const session = await resolveSession(token);
+
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        if (session.role !== 'admin') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Administrator access required.'
+          });
+        }
+
+        // 2. Require PostgreSQL
+        const pool = postgresService.getPool();
+
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Knowledge contribution storage is unavailable.'
+          });
+        }
+
+        // 3. Validate rejection reason
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        const reviewNote = typeof body.reviewNote === 'string'
+          ? cleanString(body.reviewNote, 1000, 1)
+          : null;
+
+        if (!reviewNote) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A rejection reason is required (maximum 1000 characters).'
+          });
+        }
+
+        // 4. Lock and update the pending contribution
+        const contributionId = rejectContributionMatch[1];
+        const client = await pool.connect();
+
+        try {
+          await client.query('BEGIN');
+
+          const contributionResult = await client.query(
+            `SELECT id, status
+             FROM knowledge_contributions
+             WHERE id = $1
+             FOR UPDATE`,
+            [contributionId]
+          );
+
+          if (contributionResult.rows.length === 0) {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Knowledge contribution not found.'
+            });
+          }
+
+          const contribution = contributionResult.rows[0];
+
+          if (contribution.status !== 'pending') {
+            await client.query('ROLLBACK');
+
+            return sendJson(res, 409, {
+              success: false,
+              error: 'This contribution has already been reviewed.'
+            });
+          }
+
+          const updateResult = await client.query(
+            `UPDATE knowledge_contributions
+             SET status = 'rejected',
+                 reviewer_id = $2,
+                 review_note = $3,
+                 reviewed_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING id, status, reviewer_id, review_note, reviewed_at`,
+            [contributionId, session.userId, reviewNote]
+          );
+
+          await client.query('COMMIT');
+
+          return sendJson(res, 200, {
+            success: true,
+            message: 'Knowledge contribution rejected.',
+            contribution: updateResult.rows[0]
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+
+
       // 16. General inquiries (support, partners, billing, suggestions)
       const inquiryKinds: Record<string, string> = {
         '/api/support/inquiries': 'support',
         '/api/partners/college-mou': 'partner_college_mou',
         '/api/partners/job-requirement': 'partner_job_requirement',
         '/api/partners/demo': 'partner_demo',
-        '/api/billing/pro-request': 'billing_pro_request',
-        '/api/interns/suggestions': 'intern_suggestion'
+        '/api/billing/pro-request': 'billing_pro_request'
       };
 
       if (inquiryKinds[pathname] && method === 'POST') {
@@ -931,13 +2446,16 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
         const token = authToken(req);
         let session: any = null;
-        if (kind === 'intern_suggestion') {
-          if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
+
+        if (token) {
           session = await resolveSession(token);
-          if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
-        } else if (token) {
-          session = await resolveSession(token);
-          if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+
+          if (!session) {
+            return sendJson(res, 401, {
+              success: false,
+              error: 'Invalid or expired session token.'
+            });
+          }
         }
 
         const name = typeof body.name === 'string' ? cleanString(body.name, 120, 1) : null;
@@ -946,7 +2464,6 @@ export function createServer(options: ServerOptions = {}): http.Server {
         const message = typeof body.message === 'string' ? body.message.trim().slice(0, 4000) : '';
         const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 4000) : '';
         const category = typeof body.category === 'string' ? cleanString(body.category, 120, 1) : null;
-        const suggestion = typeof body.suggestion === 'string' ? body.suggestion.trim().slice(0, 4000) : '';
 
         if (email && !isValidEmail(email)) {
           return sendJson(res, 400, { success: false, error: 'A valid email address is required.' });
@@ -958,10 +2475,6 @@ export function createServer(options: ServerOptions = {}): http.Server {
         if (kind.startsWith('partner_') && (!organization || !email || !(notes || message))) {
           return sendJson(res, 400, { success: false, error: 'Organization, email, and requirements are required.' });
         }
-        if (kind === 'intern_suggestion' && !suggestion) {
-          return sendJson(res, 400, { success: false, error: 'A suggestion is required.' });
-        }
-
         const inquiry = {
           id: generateId('inq'),
           kind,
@@ -969,7 +2482,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
           name: name || session?.name,
           email: email || session?.email,
           organization,
-          message: message || notes || suggestion,
+          message: message || notes,
           payload: body,
           status: 'received',
           createdAt: new Date().toISOString()
@@ -990,6 +2503,20 @@ export function createServer(options: ServerOptions = {}): http.Server {
         if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
         const session = await resolveSession(token);
         if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+
+        if (!['intern', 'team_lead', 'admin'].includes(String(session.role))) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'You are not authorized to view intern requests.'
+          });
+        }
+
+        if (!['intern', 'team_lead', 'admin'].includes(String(session.role))) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'You are not authorized to view intern requests.'
+          });
+        }
 
         const internId = session.internId ?? session.intern_id;
         const rows = session.role === 'admin' || session.role === 'team_lead'
@@ -1026,8 +2553,21 @@ export function createServer(options: ServerOptions = {}): http.Server {
       if (pathname === '/api/requests' && method === 'POST') {
         const token = authToken(req);
         if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
+
         const session = await resolveSession(token);
-        if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+        if (!session) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Invalid or expired session.'
+          });
+        }
+
+        if (session.role !== 'intern') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Only interns can submit requests.'
+          });
+        }
 
         const internId = session.internId ?? session.intern_id;
         if (!internId) return sendJson(res, 403, { success: false, error: 'This session is not an intern account.' });

@@ -46,19 +46,20 @@ describe('REST authentication and protected task endpoint', () => {
     });
     expect(login.status).toBe(200);
     const { session } = await login.json();
+    const cookie = login.headers.get('set-cookie')!.split(';')[0];
     expect(session.role).toBe('intern');
     expect(session.name).toBe('Server Intern');
 
-    const tasksResponse = await fetch(`${baseUrl}/api/tasks`, { headers: { Authorization: `Bearer ${session.token}` } });
+    const tasksResponse = await fetch(`${baseUrl}/api/tasks`, { headers: { Cookie: cookie } });
     expect(tasksResponse.status).toBe(200);
     expect((await tasksResponse.json()).tasks).toEqual([]);
 
     const logout = await fetch(`${baseUrl}/api/auth/logout`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${session.token}` }
+      headers: { Cookie: cookie  }
     });
     expect(logout.status).toBe(200);
-    const afterLogout = await fetch(`${baseUrl}/api/tasks`, { headers: { Authorization: `Bearer ${session.token}` } });
+    const afterLogout = await fetch(`${baseUrl}/api/tasks`, { headers: { Cookie: cookie  } });
     expect(afterLogout.status).toBe(401);
   });
 });

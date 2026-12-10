@@ -24,16 +24,22 @@ describe('GLM provider configuration', () => {
     expect(provider.configurationError()).toContain('GLM_API_KEY');
   });
 
-  it('places GLM first in the default provider list', () => {
-    const providers = createDefaultProviders({
-      GLM_API_KEY: 'test-glm-key',
-      AI_PROVIDER_ORDER: 'glm,gemini'
-    } as unknown as NodeJS.ProcessEnv);
-    expect(providers[0].config.id).toBe('glm');
-  });
+  it('uses NVIDIA Nemotron as the only default provider', () => {
+  const providers = createDefaultProviders({
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+    OPENROUTER_BASE_URL: 'https://openrouter.ai/api/v1',
+    RAG_LLM_4_PROVIDER: 'openai_compatible',
+    RAG_LLM_4_MODEL: 'nvidia/nemotron-3.5-super-vl:free',
+    AI_PROVIDER_ORDER: 'openrouter_nemotron'
+  } as unknown as NodeJS.ProcessEnv);
+
+  expect(providers).toHaveLength(1);
+  expect(providers[0].config.id).toBe('openrouter_nemotron');
+  expect(providers[0].config.model).toBe('nvidia/nemotron-3.5-super-vl:free');
+});
 
   it('calls the GLM OpenAI-compatible endpoint with a bearer token', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({
       choices: [{ message: { content: 'Hello from GLM' } }],
       usage: { prompt_tokens: 12, completion_tokens: 4 }
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }));

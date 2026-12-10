@@ -73,7 +73,10 @@ async function registerAndLogin(baseUrl: string, role: 'candidate' | 'intern') {
     body: JSON.stringify({ email, password: 'secure-password' })
   });
   expect(login.status).toBe(200);
-  return (await login.json()).session as { token: string; role: string };
+  const session = (await login.json()).session as { role: string };
+  const cookie = login.headers.get('set-cookie')!.split(';')[0];
+
+  return { session, cookie };
 }
 
 describe('server-side AI gateway', () => {
@@ -101,7 +104,22 @@ describe('server-side AI gateway', () => {
 
     expect(body.mode).toBe('live-llm');
     expect(body.configuredProviders).toBe(2);
-    expect(body.providers.map((provider: any) => provider.id)).toEqual(['primary', 'backup']);
+    expect(body.providers).toEqual([
+      {
+        name: 'Fake primary',
+        model: 'fake-primary-model',
+        configured: true
+      },
+      {
+        name: 'Fake backup',
+        model: 'fake-backup-model',
+        configured: true
+      }
+    ]);
+
+    expect(JSON.stringify(body)).not.toMatch(
+      /configurationError|cooldownRemainingMs|requestCount|successCount|failureCount|lastSuccessAt|lastError/i
+    );
     expect(JSON.stringify(body)).not.toMatch(/api[_-]?key|secret|bearer/i);
 
     const secretEnv = { GEMINI_API_KEY: 'super-secret-gemini-key' } as unknown as NodeJS.ProcessEnv;
@@ -123,6 +141,7 @@ describe('server-side AI gateway', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.answer).toBe('Grounded answer from the backup provider.');
+    expect(body.messageId).toBeNull();
     expect(body.provider.id).toBe('backup');
     expect(body.model).toBe('fake-backup-model');
     expect(body.grounded).toBe(true);
@@ -145,7 +164,7 @@ describe('server-side AI gateway', () => {
     const candidate = await registerAndLogin(baseUrl, 'candidate');
     const forbidden = await fetch(`${baseUrl}/api/ai/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${candidate.token}` },
+      headers: { 'Content-Type': 'application/json', Cookie: candidate.cookie },
       body: JSON.stringify({
         assistant: 'interns_os',
         messages: [{ role: 'user', content: 'How do I submit proof?' }],
@@ -157,7 +176,7 @@ describe('server-side AI gateway', () => {
     const intern = await registerAndLogin(baseUrl, 'intern');
     const authorized = await fetch(`${baseUrl}/api/ai/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${intern.token}` },
+      headers: { 'Content-Type': 'application/json', Cookie: intern.cookie },
       body: JSON.stringify({
         assistant: 'interns_os',
         messages: [{ role: 'user', content: 'How do I submit proof?' }],
@@ -174,7 +193,7 @@ describe('server-side AI gateway', () => {
     const intern = await registerAndLogin(baseUrl, 'intern');
     const response = await fetch(`${baseUrl}/api/ai/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${intern.token}` },
+      headers: { 'Content-Type': 'application/json', Cookie: intern.cookie },
       body: JSON.stringify({
         assistant: 'interns_os',
         messages: [{ role: 'user', content: 'Invent a leave policy.' }]
@@ -199,6 +218,48 @@ describe('server-side AI gateway', () => {
     });
     expect(malformed.status).toBe(400);
     expect((await malformed.json()).code).toBe('invalid_json');
+  });
+
+  it('protects the message feedback endpoint and validates ratings', async () => {
+    const messageId = '123e4567-e89b-12d3-a456-426614174000';
+    const endpoint = `${baseUrl}/api/messages/${messageId}/feedback`;
+
+    // Anonymous users cannot submit feedback
+    const anonymous = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rating: 5 })
+    });
+
+    expect(anonymous.status).toBe(401);
+
+    // Authenticated users must provide a valid rating
+    const intern = await registerAndLogin(baseUrl, 'intern');
+
+    const invalidRating = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: intern.cookie
+      },
+      body: JSON.stringify({ rating: 6 })
+    });
+
+    expect(invalidRating.status).toBe(400);
+
+    const invalidComment = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: intern.cookie
+      },
+      body: JSON.stringify({
+        rating: 5,
+        comment: 123
+      })
+    });
+
+    expect(invalidComment.status).toBe(400);
   });
 });
 
