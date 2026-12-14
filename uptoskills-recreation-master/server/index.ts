@@ -20,7 +20,19 @@ import http from 'http';
 import { postgresService } from './db/postgres';
 export { postgresService } from './db/postgres';
 import { AIRouter, createDefaultAIRouter } from './ai/router';
-import { buildSystemPrompt, EvidenceItem } from './ai/prompts';
+import {
+  CanonicalRole,
+  isAdminRole,
+  isInternOpsRole,
+  isPrivilegedSignupRole,
+  normalizeCanonicalRole,
+  normalizeProvisionableRole
+} from './rbac';
+import {
+  HttpPythonRagClient,
+  PythonRagClient,
+  PythonRagUnavailableError
+} from './ragClient';
 import {
   HttpError,
   RateLimiter,
@@ -34,6 +46,7 @@ import {
   getCorsHeaders,
   hashPassword,
   hashSessionToken,
+  isCookieOriginAuthorized,
   isHttpUrl,
   isValidEmail,
   normalizeEmail,
@@ -56,6 +69,7 @@ interface ServerState {
   tasks: Map<string, any>;
   passwordResetTokens: Map<string, any>;
   emailVerificationTokens: Map<string, any>;
+  internProvisioningTokens: Map<string, any>;
   certificates: Map<string, any>;
   applications: Map<string, any>;
   inquiries: Map<string, any>;
@@ -69,6 +83,7 @@ const state: ServerState = {
   tasks: new Map(),
   passwordResetTokens: new Map(),
   emailVerificationTokens: new Map(),
+  internProvisioningTokens: new Map(),
   certificates: new Map(),
   applications: new Map(),
   inquiries: new Map(),
@@ -113,34 +128,44 @@ async function resolveSession(rawToken: string): Promise<any | null> {
 
   if (!session) {
     const rows = await postgresService.query(
-      'SELECT * FROM sessions WHERE token = $1 AND expires_at > NOW()',
+      `SELECT
+         s.*,
+         u.role AS current_role,
+         u.name AS current_name,
+         u.email AS current_email,
+         u.intern_id AS current_intern_id,
+         u.email_verified AS current_email_verified
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = $1
+         AND s.expires_at > NOW()`,
       [tokenHash]
     );
     if (rows?.length) session = rows[0];
   }
 
-  // Backward compatibility for sessions issued before token hashing existed.
-  if (!session) {
-    const legacyRows = await postgresService.query(
-      'SELECT * FROM sessions WHERE token = $1 AND expires_at > NOW()',
-      [rawToken]
-    );
-    if (legacyRows?.length) session = legacyRows[0];
-  }
-
-    // Normalize PostgreSQL snake_case fields to the backend's camelCase format.
+  // Normalize PostgreSQL snake_case fields to the backend's camelCase format.
   if (session && !session.userId && session.user_id) {
     const {
       user_id,
       intern_id,
       expires_at,
+      current_role,
+      current_name,
+      current_email,
+      current_intern_id,
+      current_email_verified,
       ...rest
     } = session;
 
     session = {
       ...rest,
       userId: user_id,
-      internId: intern_id,
+      role: current_role ?? rest.role,
+      name: current_name ?? rest.name,
+      email: current_email ?? rest.email,
+      internId: current_intern_id ?? intern_id,
+      emailVerified: Boolean(current_email_verified ?? rest.email_verified ?? false),
       expiresAt: expires_at
     };
   }
@@ -149,9 +174,40 @@ async function resolveSession(rawToken: string): Promise<any | null> {
   if (!session || !Number.isFinite(Date.parse(expiry)) || Date.parse(expiry) <= Date.now()) {
     state.sessions.delete(tokenHash);
     if (session) {
-      await postgresService.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, rawToken]);
+      await postgresService.query('DELETE FROM sessions WHERE token = $1', [tokenHash]);
     }
     return null;
+  }
+
+  // Synchronize live authoritative user role/emailVerified/internId from users store.
+  const userId = String(session.userId || '').trim();
+  const memUser = state.users.get(userId);
+  if (memUser) {
+    const canonicalRole = normalizeCanonicalRole(memUser.role);
+    if (!canonicalRole) {
+      state.sessions.delete(tokenHash);
+      return null;
+    }
+    session = {
+      ...session,
+      role: canonicalRole,
+      name: memUser.name ?? session.name,
+      email: memUser.email ?? session.email,
+      internId: memUser.internId ?? memUser.intern_id ?? undefined,
+      emailVerified: Boolean(memUser.emailVerified ?? memUser.email_verified ?? false)
+    };
+  } else {
+    const canonicalRole = normalizeCanonicalRole(session.role);
+    if (!canonicalRole) {
+      state.sessions.delete(tokenHash);
+      await postgresService.query('DELETE FROM sessions WHERE token = $1', [tokenHash]);
+      return null;
+    }
+    session = {
+      ...session,
+      role: canonicalRole,
+      emailVerified: Boolean(session.emailVerified ?? session.email_verified ?? false)
+    };
   }
 
   return session;
@@ -217,42 +273,77 @@ function normalizeChatMessages(raw: unknown): Array<{ role: 'user' | 'assistant'
   return messages;
 }
 
-function normalizeEvidence(raw: unknown): EvidenceItem[] {
-  if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw)) {
-    throw new HttpError(400, 'evidence must be an array when provided.', 'invalid_evidence');
-  }
+const FORBIDDEN_AI_CHAT_FIELDS = [
+  'evidence',
+  'userId',
+  'user_id',
+  'ownerUserId',
+  'owner_user_id',
+  'role',
+  'roles',
+  'authVerified',
+  'auth_verified',
+  'authScope',
+  'auth_scope',
+  'internId',
+  'intern_id',
+  'trustedAuthContext',
+  'trusted_auth_context',
+] as const;
 
-  return raw.slice(0, 6).map((item, index) => {
-    if (!item || typeof item !== 'object') {
-      throw new HttpError(400, `Evidence item ${index + 1} must be an object.`, 'invalid_evidence_item');
-    }
-    const value = item as Record<string, unknown>;
-    const title = cleanString(value.title, 200, 1);
-    const excerpt = cleanString(value.excerpt, 2000, 1);
-    if (!title || !excerpt) {
-      throw new HttpError(400, 'Each evidence item requires a title and excerpt.', 'invalid_evidence_item');
-    }
-    if (value.sourceUrl !== undefined && value.sourceUrl !== '' && !isHttpUrl(value.sourceUrl, 500)) {
-      throw new HttpError(400, 'Evidence sourceUrl must be a valid http(s) URL.', 'invalid_evidence_url');
-    }
-    return {
-      title,
-      excerpt,
-      sourceUrl: typeof value.sourceUrl === 'string' && value.sourceUrl ? value.sourceUrl : undefined,
-      section: cleanString(value.section, 150) || undefined,
-      docId: cleanString(value.docId, 150) || undefined,
-      chunkId: cleanString(value.chunkId, 150) || undefined
-    };
-  });
+const INTERN_ID_REGEX = /^INT-[A-Z0-9-]{4,32}$/;
+
+export interface SeedUserInput {
+  id?: string;
+  name: string;
+  email: string;
+  password: string;
+  role: CanonicalRole;
+  internId?: string;
+  emailVerified?: boolean;
 }
 
 export interface ServerOptions {
   aiRouter?: AIRouter;
+  pythonRagClient?: PythonRagClient;
+  seedUsers?: SeedUserInput[];
+  onEmailVerificationToken?: (info: { userId: string; email: string; token: string }) => void;
+  onPasswordResetToken?: (info: { userId: string; email: string; token: string }) => void;
 }
 
 export function createServer(options: ServerOptions = {}): http.Server {
   const aiRouter = options.aiRouter ?? createDefaultAIRouter();
+  const pythonRagClient = options.pythonRagClient ?? new HttpPythonRagClient();
+
+  if (options.seedUsers && options.seedUsers.length > 0) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Test seedUsers option cannot be used in production.');
+    }
+    for (const seed of options.seedUsers) {
+      const canonicalRole = normalizeCanonicalRole(seed.role);
+      if (!canonicalRole) {
+        throw new Error(`Invalid seed user role: ${String(seed.role)}`);
+      }
+      const cleanEmail = normalizeEmail(seed.email);
+      const userId = seed.id || generateId('usr');
+      const internId =
+        seed.internId ||
+        (isInternOpsRole(canonicalRole) ? `INT-${userId.slice(4, 16).toUpperCase()}` : undefined);
+      state.users.set(userId, {
+        id: userId,
+        name: seed.name,
+        email: cleanEmail,
+        passwordHash: hashPassword(seed.password),
+        role: canonicalRole,
+        internId,
+        emailVerified: seed.emailVerified ?? true,
+        coins: 0,
+        xp: 0,
+        profileProgress: 100,
+        createdAt: new Date().toISOString()
+      });
+    }
+  }
 
   const server = http.createServer(async (req, res) => {
     applySecurityHeaders(res);
@@ -282,6 +373,97 @@ export function createServer(options: ServerOptions = {}): http.Server {
           code: 'rate_limited'
         }, { 'Retry-After': String(globalLimit.retryAfterSeconds) });
       }
+
+      // Enforce Origin / Sec-Fetch-Site CSRF protection on cookie-authenticated mutations.
+      const reqBearer = bearerToken(req);
+      const reqCookies = parseCookies(req.headers.cookie);
+      if (
+        !reqBearer &&
+        Boolean(reqCookies[SESSION_COOKIE_NAME]) &&
+        ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) &&
+        !isCookieOriginAuthorized(req)
+      ) {
+        return sendJson(res, 403, {
+          success: false,
+          error: 'Cross-site request blocked by CSRF protection.',
+          code: 'csrf_forbidden'
+        });
+      }
+
+      const issueEmailVerification = async (userId: string, email: string): Promise<void> => {
+        const rawVerifyToken = `emv_${generateSessionToken()}`;
+        const verifyHash = hashSessionToken(rawVerifyToken);
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+        for (const [k, rec] of state.emailVerificationTokens.entries()) {
+          if (rec.userId === userId) state.emailVerificationTokens.delete(k);
+        }
+        await postgresService.query('DELETE FROM email_verification_tokens WHERE user_id = $1', [userId]);
+        state.emailVerificationTokens.set(verifyHash, {
+          token: verifyHash,
+          userId,
+          expiresAt,
+          used: false
+        });
+        await postgresService.query(
+          'INSERT INTO email_verification_tokens (token, user_id, expires_at) VALUES ($1, $2, $3)',
+          [verifyHash, userId, expiresAt]
+        );
+        options.onEmailVerificationToken?.({ userId, email, token: rawVerifyToken });
+      };
+
+      const requireInternOpsSession = async (
+        forbiddenMessage: string
+      ): Promise<any | null> => {
+        const token = authToken(req);
+        if (!token) {
+          sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
+          return null;
+        }
+        const session = await resolveSession(token);
+        if (!session) {
+          sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+          return null;
+        }
+        if (!isInternOpsRole(session.role)) {
+          sendJson(res, 403, { success: false, error: forbiddenMessage, code: 'forbidden' });
+          return null;
+        }
+        if (session.emailVerified !== true) {
+          sendJson(res, 403, {
+            success: false,
+            error: 'Verified email address is required for Interns OS access.',
+            code: 'email_not_verified'
+          });
+          return null;
+        }
+        return session;
+      };
+
+      const requireVerifiedAdminSession = async (): Promise<any | null> => {
+        const token = authToken(req);
+        if (!token) {
+          sendJson(res, 401, { success: false, error: 'Authentication required.' });
+          return null;
+        }
+        const session = await resolveSession(token);
+        if (!session) {
+          sendJson(res, 401, { success: false, error: 'Invalid or expired session.' });
+          return null;
+        }
+        if (!isAdminRole(session.role)) {
+          sendJson(res, 403, { success: false, error: 'Administrator access required.', code: 'forbidden' });
+          return null;
+        }
+        if (session.emailVerified !== true) {
+          sendJson(res, 403, {
+            success: false,
+            error: 'Verified email address is required for administrator actions.',
+            code: 'email_not_verified'
+          });
+          return null;
+        }
+        return session;
+      };
 
       // 1. Health & PostgreSQL Status Check
       if (pathname === '/api/health' || pathname === '/api/status') {
@@ -415,15 +597,22 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Interns OS is restricted to authorized roles
-        if (
-          assistantType === 'interns_os' &&
-          !['intern', 'team_lead', 'admin'].includes(session.role)
-        ) {
-          return sendJson(res, 403, {
-            success: false,
-            error: 'You are not authorized to use Interns OS.'
-          });
+        // 3. Interns OS is restricted to verified authorized roles
+        if (assistantType === 'interns_os') {
+          if (!isInternOpsRole(session.role)) {
+            return sendJson(res, 403, {
+              success: false,
+              error: 'You are not authorized to use Interns OS.',
+              code: 'forbidden'
+            });
+          }
+          if (session.emailVerified !== true) {
+            return sendJson(res, 403, {
+              success: false,
+              error: 'Verified email address is required to use Interns OS.',
+              code: 'email_not_verified'
+            });
+          }
         }
 
         // 4. Ensure PostgreSQL is available
@@ -940,18 +1129,20 @@ export function createServer(options: ServerOptions = {}): http.Server {
         });
       }
 
-      // 3. AI Gateway: grounded chat with bounded retry and fallback
+      // 3. AI Gateway: fail-closed Python RAG delegation (no untrusted client evidence or direct LLM bypass)
       if (pathname === '/api/ai/chat' && method === 'POST') {
-        const aiLimit = aiLimiter.check(`ai:${ip}`, 30, 60_000);
-        if (!aiLimit.allowed) {
-          return sendJson(res, 429, {
-            success: false,
-            error: 'AI request limit reached. Please retry shortly.',
-            code: 'rate_limited'
-          }, { 'Retry-After': String(aiLimit.retryAfterSeconds) });
+        const body = await readJsonBody(req) as Record<string, unknown>;
+
+        for (const forbiddenField of FORBIDDEN_AI_CHAT_FIELDS) {
+          if (Object.prototype.hasOwnProperty.call(body, forbiddenField) && body[forbiddenField] !== undefined) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Client-supplied evidence and identity/role fields are not accepted.',
+              code: 'untrusted_client_fields_forbidden'
+            });
+          }
         }
 
-        const body = await readJsonBody(req) as Record<string, unknown>;
         const assistant = body.assistant;
         if (assistant !== 'public' && assistant !== 'interns_os') {
           return sendJson(res, 400, {
@@ -961,9 +1152,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-                // Optional conversation ID for authenticated chat persistence
+        // Optional conversation ID for authenticated chat persistence
         const conversationId = body.conversationId;
-
         if (
           conversationId !== undefined &&
           (
@@ -978,12 +1168,38 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-                let session: any = null;
+        let documentIds: string[] | undefined;
+        if (body.documentIds !== undefined) {
+          if (!Array.isArray(body.documentIds) || body.documentIds.length > 20) {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'documentIds must be an array of at most 20 identifiers.',
+              code: 'invalid_document_ids'
+            });
+          }
+          documentIds = [];
+          for (const rawDocId of body.documentIds) {
+            const cleanDocId = cleanString(rawDocId, 128, 1);
+            if (!cleanDocId) {
+              return sendJson(res, 400, {
+                success: false,
+                error: 'Each documentId must be a non-empty string.',
+                code: 'invalid_document_ids'
+              });
+            }
+            documentIds.push(cleanDocId);
+          }
+        }
 
-        // Authentication is required for Interns OS or persisted conversations.
-        if (assistant === 'interns_os' || conversationId !== undefined) {
-          const token = authToken(req);
+        const token = authToken(req);
+        let session: any = null;
 
+        if (
+          token ||
+          assistant === 'interns_os' ||
+          conversationId !== undefined ||
+          documentIds !== undefined
+        ) {
           if (!token) {
             return sendJson(res, 401, {
               success: false,
@@ -993,7 +1209,6 @@ export function createServer(options: ServerOptions = {}): http.Server {
           }
 
           session = await resolveSession(token);
-
           if (!session) {
             return sendJson(res, 401, {
               success: false,
@@ -1002,29 +1217,35 @@ export function createServer(options: ServerOptions = {}): http.Server {
             });
           }
 
-          // Interns OS has an additional role requirement.
-          if (
-            assistant === 'interns_os' &&
-            !['intern', 'team_lead', 'admin'].includes(String(session.role))
-          ) {
-            return sendJson(res, 403, {
-              success: false,
-              error: 'This session is not authorized to use the Interns OS assistant.',
-              code: 'forbidden'
-            });
+          if (assistant === 'interns_os') {
+            if (!isInternOpsRole(session.role)) {
+              return sendJson(res, 403, {
+                success: false,
+                error: 'This session is not authorized to use the Interns OS assistant.',
+                code: 'forbidden'
+              });
+            }
+            if (session.emailVerified !== true) {
+              return sendJson(res, 403, {
+                success: false,
+                error: 'Verified email address is required to use the Interns OS assistant.',
+                code: 'email_not_verified'
+              });
+            }
           }
         }
 
-        let messages = normalizeChatMessages(body.messages);
-        const evidence = normalizeEvidence(body.evidence);
-
-        if (assistant === 'interns_os' && evidence.length === 0) {
-          return sendJson(res, 422, {
+        const aiLimitKey = session ? `ai:user:${session.userId}` : `ai:${ip}`;
+        const aiLimit = aiLimiter.check(aiLimitKey, 30, 60_000);
+        if (!aiLimit.allowed) {
+          return sendJson(res, 429, {
             success: false,
-            error: 'The Interns OS assistant only answers from retrieved intern handbook evidence.',
-            code: 'evidence_required'
-          });
+            error: 'AI request limit reached. Please retry shortly.',
+            code: 'rate_limited'
+          }, { 'Retry-After': String(aiLimit.retryAfterSeconds) });
         }
+
+        let messages = normalizeChatMessages(body.messages);
 
         let conversationPool: any = null;
         let currentUserMessage: { role: 'user' | 'assistant'; content: string } | null = null;
@@ -1084,27 +1305,60 @@ export function createServer(options: ServerOptions = {}): http.Server {
             ...storedHistory,
             currentUserMessage
           ];
-
         }
 
-        const outcome = await aiRouter.chat({
-          messages,
-          system: buildSystemPrompt(assistant, evidence),
-          maxTokens: 700,
-          temperature: 0.35
-        });
+        // Derive Python RAG auth assertion strictly from verified server session state.
+        const serverRole = session ? normalizeCanonicalRole(session.role) ?? 'candidate' : 'candidate';
+        const ragAuthContext =
+          assistant === 'interns_os'
+            ? {
+                userId: String(session.userId),
+                sessionId: String(session.token),
+                roles: [serverRole],
+                emailVerified: session.emailVerified === true,
+                anonymous: false
+              }
+            : session
+              ? {
+                  userId: String(session.userId),
+                  sessionId: String(session.token),
+                  roles: ['candidate'] as CanonicalRole[],
+                  emailVerified: session.emailVerified === true,
+                  anonymous: false
+                }
+              : {
+                  roles: ['candidate'] as CanonicalRole[],
+                  emailVerified: false,
+                  anonymous: true
+                };
 
-        if (!outcome.ok || !outcome.result) {
-          const statusCode = outcome.errorCode === 'no_provider' || outcome.errorCode === 'providers_cooling' ? 503 : 502;
-          return sendJson(res, statusCode, {
+        let ragOutcome;
+        try {
+          ragOutcome = await pythonRagClient.chat({
+            assistant,
+            messages,
+            conversationId: typeof conversationId === 'string' ? conversationId : undefined,
+            documentIds,
+            authContext: ragAuthContext
+          });
+        } catch (err) {
+          if (err instanceof PythonRagUnavailableError) {
+            return sendJson(res, err.statusCode, {
+              success: false,
+              error: err.message,
+              code: err.errorCode,
+              grounded: false
+            });
+          }
+          return sendJson(res, 503, {
             success: false,
-            error: outcome.errorMessage || 'No AI provider is currently available. No answer was generated.',
-            code: outcome.errorCode || 'ai_unavailable',
-            attempts: outcome.attempts
+            error: 'Python RAG service failed; fail-closed without direct LLM fallback.',
+            code: 'rag_service_unavailable',
+            grounded: false
           });
         }
 
-                // Persist both messages after a successful AI response.
+        // Persist both messages after a successful Python RAG response.
         if (
           conversationId !== undefined &&
           conversationPool &&
@@ -1115,7 +1369,6 @@ export function createServer(options: ServerOptions = {}): http.Server {
           try {
             await client.query('BEGIN');
 
-            // Recheck ownership before saving.
             const ownershipCheck = await client.query(
               `SELECT id
                FROM conversations
@@ -1136,24 +1389,21 @@ export function createServer(options: ServerOptions = {}): http.Server {
               });
             }
 
-            // Save the user's message.
             await client.query(
               `INSERT INTO messages (conversation_id, role, content, created_at)
                VALUES ($1, 'user', $2, clock_timestamp())`,
               [conversationId, currentUserMessage.content]
             );
 
-            // Save the assistant's response and capture its database ID.
             const assistantMessageResult = await client.query(
               `INSERT INTO messages (conversation_id, role, content, created_at)
-              VALUES ($1, 'assistant', $2, clock_timestamp())
-              RETURNING id`,
-              [conversationId, outcome.result.text]
+               VALUES ($1, 'assistant', $2, clock_timestamp())
+               RETURNING id`,
+              [conversationId, ragOutcome.answer]
             );
 
             assistantMessageId = assistantMessageResult.rows[0].id;
 
-            // Update the conversation's activity timestamp.
             await client.query(
               `UPDATE conversations
                SET updated_at = NOW()
@@ -1163,7 +1413,11 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
             await client.query('COMMIT');
           } catch (error) {
-            await client.query('ROLLBACK');
+            try {
+              await client.query('ROLLBACK');
+            } catch {
+              // Ignore rollback failure on dropped connection.
+            }
             throw error;
           } finally {
             client.release();
@@ -1173,20 +1427,19 @@ export function createServer(options: ServerOptions = {}): http.Server {
         return sendJson(res, 200, {
           success: true,
           assistant,
-          answer: outcome.result.text,
+          answer: ragOutcome.answer,
+          responseStatus: ragOutcome.response_status,
           messageId: assistantMessageId,
-          provider: {
-            id: outcome.result.providerId,
-            name: outcome.result.providerName,
-            mode: outcome.result.mode
-          },
-          model: outcome.result.model,
-          grounded: evidence.length > 0,
-          evidenceUsed: evidence.length,
-          fallbackUsed: outcome.attempts.length > 1,
-          latencyMs: outcome.result.latencyMs,
-          usage: outcome.result.usage,
-          attempts: outcome.attempts
+          provider: ragOutcome.provider,
+          model: ragOutcome.model,
+          grounded: ragOutcome.grounded,
+          citations: ragOutcome.citations,
+          retrievedSources: ragOutcome.retrieved_sources ?? [],
+          limitations: ragOutcome.limitations ?? [],
+          needsClarification: ragOutcome.needs_clarification ?? false,
+          clarificationQuestions: ragOutcome.clarification_questions ?? [],
+          fallbackUsed: false,
+          latencyMs: ragOutcome.latencyMs
         });
       }
 
@@ -1204,7 +1457,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
         const body = await readJsonBody(req) as Record<string, unknown>;
         const name = cleanString(body.name, 100, 2);
         const password = typeof body.password === 'string' ? body.password : null;
-        const requestedRole = body.role ?? 'candidate';
+        const requestedRole = body.role;
 
         if (!name || !isValidEmail(body.email) || !password) {
           return sendJson(res, 400, {
@@ -1218,11 +1471,20 @@ export function createServer(options: ServerOptions = {}): http.Server {
             error: 'Password must be between 6 and 200 characters long.'
           });
         }
-        if (requestedRole !== 'candidate' && requestedRole !== 'intern') {
-          return sendJson(res, 400, {
-            success: false,
-            error: 'This account type cannot be created through public registration.'
-          });
+        if (requestedRole !== undefined) {
+          if (typeof requestedRole !== 'string') {
+            return sendJson(res, 400, {
+              success: false,
+              error: 'Role must be a string when provided.'
+            });
+          }
+          if (isPrivilegedSignupRole(requestedRole) || normalizeCanonicalRole(requestedRole) !== 'candidate') {
+            return sendJson(res, 403, {
+              success: false,
+              error: 'Public registration is restricted to candidate accounts; privileged roles require admin provisioning.',
+              code: 'forbidden_role_registration'
+            });
+          }
         }
 
         const cleanEmail = normalizeEmail(body.email);
@@ -1249,20 +1511,22 @@ export function createServer(options: ServerOptions = {}): http.Server {
           name,
           email: cleanEmail,
           passwordHash: hashPassword(password),
-          role: requestedRole as 'candidate' | 'intern',
+          role: 'candidate' as const,
           coins: 0,
           xp: 0,
           profileProgress: 15,
-          internId: requestedRole === 'intern' ? `INT-${userId.slice(4, 16).toUpperCase()}` : undefined,
+          internId: undefined,
+          emailVerified: false,
           createdAt: new Date().toISOString()
         };
 
         state.users.set(newUser.id, newUser);
 
         await postgresService.query(
-          'INSERT INTO users (id, name, email, password_hash, role, coins, xp, profile_progress, intern_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-          [newUser.id, newUser.name, newUser.email, newUser.passwordHash, newUser.role, newUser.coins, newUser.xp, newUser.profileProgress, newUser.internId]
+          'INSERT INTO users (id, name, email, password_hash, role, coins, xp, profile_progress, intern_id, email_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+          [newUser.id, newUser.name, newUser.email, newUser.passwordHash, newUser.role, newUser.coins, newUser.xp, newUser.profileProgress, null, false]
         );
+        await issueEmailVerification(newUser.id, newUser.email);
 
         const publicUser = { ...newUser, passwordHash: undefined };
         return sendJson(res, 201, { success: true, user: publicUser });
@@ -1311,6 +1575,24 @@ export function createServer(options: ServerOptions = {}): http.Server {
           return sendJson(res, 401, { success: false, error: 'Invalid email or password.' });
         }
 
+        const resolvedRole = normalizeCanonicalRole(foundUser.role);
+        if (!resolvedRole) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Account role is not permitted for sign-in.',
+            code: 'forbidden_role'
+          });
+        }
+
+        const isEmailVerified = Boolean(foundUser.email_verified ?? foundUser.emailVerified ?? false);
+        if (process.env.REQUIRE_EMAIL_VERIFICATION === 'true' && !isEmailVerified) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Email verification is required before signing in.',
+            code: 'email_not_verified'
+          });
+        }
+
         if (verification.needsRehash) {
           const upgradedHash = hashPassword(password);
           if (foundUser.passwordHash !== undefined || state.users.has(foundUser.id)) {
@@ -1328,11 +1610,12 @@ export function createServer(options: ServerOptions = {}): http.Server {
         const session = {
           token: tokenHash,
           userId: foundUser.id,
-          role: foundUser.role,
+          role: resolvedRole,
           name: foundUser.name,
           email: foundUser.email,
           avatar: foundUser.avatar,
           internId: foundUser.intern_id || foundUser.internId,
+          emailVerified: isEmailVerified,
           coins: Number(foundUser.coins ?? 0),
           xp: Number(foundUser.xp ?? 0),
           profileProgress: Number(foundUser.profile_progress ?? foundUser.profileProgress ?? 0),
@@ -1371,7 +1654,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
         if (token) {
           const tokenHash = hashSessionToken(token);
           state.sessions.delete(tokenHash);
-          await postgresService.query('DELETE FROM sessions WHERE token = $1 OR token = $2', [tokenHash, token]);
+          await postgresService.query('DELETE FROM sessions WHERE token = $1', [tokenHash]);
         }
         return sendJson(res, 200, { success: true, message: 'Successfully logged out.' }, {
           'Set-Cookie': clearSessionCookie()
@@ -1380,17 +1663,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 8. Tasks: authenticated collection
       if (pathname === '/api/tasks' && method === 'GET') {
-        const token = authToken(req);
-        if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
-        const session = await resolveSession(token);
-        if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
-
-        if (!['intern', 'admin'].includes(String(session.role))) {
-          return sendJson(res, 403, {
-            success: false,
-            error: 'You are not authorized to view tasks.'
-          });
-        }
+        const session = await requireInternOpsSession('You are not authorized to view tasks.');
+        if (!session) return;
 
         const sessionInternId = session.internId ?? session.intern_id;
 
@@ -1415,10 +1689,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
       // 9. Tasks: submit proof
       const proofRoute = pathname.match(/^\/api\/tasks\/([^/]+)\/proof$/);
       if (proofRoute && method === 'POST') {
-        const token = authToken(req);
-        if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
-        const session = await resolveSession(token);
-        if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+        const session = await requireInternOpsSession('You are not authorized to submit task proofs.');
+        if (!session) return;
 
         const taskId = decodeURIComponent(proofRoute[1]);
         if (!taskId || taskId.length > 64) {
@@ -1510,7 +1782,10 @@ export function createServer(options: ServerOptions = {}): http.Server {
             [tokenHash, userId, expiresAt]
           );
 
-          if (process.env.NODE_ENV !== 'production') devResetToken = rawToken;
+          options.onPasswordResetToken?.({ userId, email: cleanEmail, token: rawToken });
+          if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_DEV_RESET_TOKEN === 'true') {
+            devResetToken = rawToken;
+          }
         }
 
         const response: Record<string, unknown> = {
@@ -1699,8 +1974,17 @@ export function createServer(options: ServerOptions = {}): http.Server {
         });
       }
 
-      // 12. Auth: verify email
+      // 12. Auth: verify email (rate-limited, hashed token lookup only)
       if (pathname === '/api/auth/verify-email' && method === 'POST') {
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
+        if (!authLimit.allowed) {
+          return sendJson(res, 429, {
+            success: false,
+            error: 'Too many authentication attempts. Please retry shortly.',
+            code: 'rate_limited'
+          }, { 'Retry-After': String(authLimit.retryAfterSeconds) });
+        }
+
         const body = await readJsonBody(req) as Record<string, unknown>;
         const token = typeof body.token === 'string' ? body.token.trim() : '';
         if (!token) return sendJson(res, 400, { success: false, error: 'A verification token is required.' });
@@ -1708,11 +1992,10 @@ export function createServer(options: ServerOptions = {}): http.Server {
         const tokenHash = hashSessionToken(token);
         let record: any = state.emailVerificationTokens.get(tokenHash);
         if (!record) {
-          const rows = await postgresService.query('SELECT * FROM email_verification_tokens WHERE token = $1', [tokenHash]);
-          if (rows?.length) record = rows[0];
-        }
-        if (!record) {
-          const rows = await postgresService.query('SELECT * FROM email_verification_tokens WHERE token = $1', [token]);
+          const rows = await postgresService.query(
+            'SELECT * FROM email_verification_tokens WHERE token = $1 AND used_at IS NULL',
+            [tokenHash]
+          );
           if (rows?.length) record = rows[0];
         }
 
@@ -1723,14 +2006,214 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
         const userId = String(record.userId ?? record.user_id);
         state.emailVerificationTokens.delete(tokenHash);
-        if (record.token) state.emailVerificationTokens.delete(String(record.token));
-        await postgresService.query('DELETE FROM email_verification_tokens WHERE token = $1 OR token = $2', [tokenHash, token]);
+        await postgresService.query('DELETE FROM email_verification_tokens WHERE token = $1', [tokenHash]);
         await postgresService.query('UPDATE users SET email_verified = TRUE, email_verified_at = NOW(), updated_at = NOW() WHERE id = $1', [userId]);
 
         const memoryUser = state.users.get(userId);
         if (memoryUser) state.users.set(userId, { ...memoryUser, emailVerified: true });
+        for (const [sessKey, sessVal] of state.sessions.entries()) {
+          if (sessVal.userId === userId) {
+            state.sessions.set(sessKey, { ...sessVal, emailVerified: true });
+          }
+        }
 
         return sendJson(res, 200, { success: true, message: 'Email verified successfully.' });
+      }
+
+      // 12b. Auth: request new email verification token (generic response, no account enumeration)
+      if (pathname === '/api/auth/request-email-verification' && method === 'POST') {
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
+        if (!authLimit.allowed) {
+          return sendJson(res, 429, {
+            success: false,
+            error: 'Too many authentication attempts. Please retry shortly.',
+            code: 'rate_limited'
+          }, { 'Retry-After': String(authLimit.retryAfterSeconds) });
+        }
+
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        if (!isValidEmail(body.email)) {
+          return sendJson(res, 400, { success: false, error: 'A valid email address is required.' });
+        }
+        const cleanEmail = normalizeEmail(body.email);
+
+        let targetUser: any = null;
+        const pgRows = await postgresService.query(
+          'SELECT id, email, email_verified FROM users WHERE email = $1 LIMIT 1',
+          [cleanEmail]
+        );
+        if (pgRows?.length) {
+          targetUser = pgRows[0];
+        } else {
+          for (const user of state.users.values()) {
+            if (user.email === cleanEmail) {
+              targetUser = user;
+              break;
+            }
+          }
+        }
+
+        if (targetUser && !(targetUser.email_verified ?? targetUser.emailVerified)) {
+          await issueEmailVerification(String(targetUser.id), cleanEmail);
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          message: 'If an unverified account with that email exists, a verification token has been issued.'
+        });
+      }
+
+      // 12c. Auth: accept admin-issued intern provisioning invite token (verified email required)
+      if (pathname === '/api/auth/accept-intern-invite' && method === 'POST') {
+        const authLimit = authLimiter.check(`auth:${ip}`, AUTH_RATE_LIMIT, 60_000);
+        if (!authLimit.allowed) {
+          return sendJson(res, 429, {
+            success: false,
+            error: 'Too many authentication attempts. Please retry shortly.',
+            code: 'rate_limited'
+          }, { 'Retry-After': String(authLimit.retryAfterSeconds) });
+        }
+
+        const token = authToken(req);
+        if (!token) return sendJson(res, 401, { success: false, error: 'Authentication required.' });
+        const session = await resolveSession(token);
+        if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
+
+        if (session.emailVerified !== true) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Verified email address is required before claiming an intern invite.',
+            code: 'email_not_verified'
+          });
+        }
+
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        if (body.role !== undefined || body.assignedRole !== undefined || body.internId !== undefined || body.email !== undefined) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invite redemption cannot supply client role, email, or internId overrides.',
+            code: 'untrusted_client_fields_forbidden'
+          });
+        }
+
+        const rawInvite = typeof body.token === 'string' ? body.token.trim() : '';
+        if (!rawInvite) {
+          return sendJson(res, 400, { success: false, error: 'An invite token is required.' });
+        }
+
+        const inviteHash = hashSessionToken(rawInvite);
+        const sessionEmail = normalizeEmail(String(session.email || ''));
+        const pool = postgresService.getPool();
+        let assignedRole: string | undefined;
+        let assignedInternId: string | undefined;
+
+        if (!pool) {
+          const invite = state.internProvisioningTokens.get(inviteHash);
+          if (
+            !invite ||
+            invite.used ||
+            !Number.isFinite(Date.parse(invite.expiresAt)) ||
+            Date.parse(invite.expiresAt) <= Date.now()
+          ) {
+            return sendJson(res, 400, { success: false, error: 'This invite token is invalid or has expired.' });
+          }
+          if (normalizeEmail(String(invite.email)) !== sessionEmail) {
+            return sendJson(res, 403, {
+              success: false,
+              error: 'This intern invite was issued for a different email address.',
+              code: 'invite_email_mismatch'
+            });
+          }
+
+          assignedRole = String(invite.assignedRole);
+          assignedInternId = String(invite.internId || `INT-${String(session.userId).slice(4, 16).toUpperCase()}`);
+          state.internProvisioningTokens.delete(inviteHash);
+
+          const memUser = state.users.get(session.userId);
+          if (memUser) {
+            state.users.set(session.userId, { ...memUser, role: assignedRole, internId: assignedInternId });
+          }
+          for (const [sessKey, sessVal] of state.sessions.entries()) {
+            if (sessVal.userId === session.userId) {
+              state.sessions.set(sessKey, { ...sessVal, role: assignedRole, internId: assignedInternId });
+            }
+          }
+        } else {
+          const client = await pool.connect();
+          try {
+            await client.query('BEGIN');
+            const inviteRows = await client.query(
+              `SELECT token, email, assigned_role, intern_id
+               FROM intern_provisioning_tokens
+               WHERE token = $1 AND used_at IS NULL AND expires_at > NOW()
+               FOR UPDATE`,
+              [inviteHash]
+            );
+            if (inviteRows.rows.length === 0) {
+              await client.query('ROLLBACK');
+              return sendJson(res, 400, { success: false, error: 'This invite token is invalid or has expired.' });
+            }
+            const inviteRow = inviteRows.rows[0];
+            if (normalizeEmail(String(inviteRow.email)) !== sessionEmail) {
+              await client.query('ROLLBACK');
+              return sendJson(res, 403, {
+                success: false,
+                error: 'This intern invite was issued for a different email address.',
+                code: 'invite_email_mismatch'
+              });
+            }
+
+            assignedRole = String(inviteRow.assigned_role);
+            assignedInternId = String(
+              inviteRow.intern_id || `INT-${String(session.userId).slice(4, 16).toUpperCase()}`
+            );
+
+            await client.query(
+              'UPDATE intern_provisioning_tokens SET used_at = NOW() WHERE token = $1',
+              [inviteHash]
+            );
+            await client.query(
+              'UPDATE users SET role = $1, intern_id = $2, updated_at = NOW() WHERE id = $3',
+              [assignedRole, assignedInternId, session.userId]
+            );
+            await client.query(
+              'UPDATE sessions SET role = $1, intern_id = $2 WHERE user_id = $3',
+              [assignedRole, assignedInternId, session.userId]
+            );
+            await client.query('COMMIT');
+          } catch (err) {
+            try {
+              await client.query('ROLLBACK');
+            } catch {
+              // Ignore rollback failure on dropped connection.
+            }
+            throw err;
+          } finally {
+            client.release();
+          }
+
+          state.internProvisioningTokens.delete(inviteHash);
+          const memUser = state.users.get(session.userId);
+          if (memUser) {
+            state.users.set(session.userId, { ...memUser, role: assignedRole, internId: assignedInternId });
+          }
+          for (const [sessKey, sessVal] of state.sessions.entries()) {
+            if (sessVal.userId === session.userId) {
+              state.sessions.set(sessKey, { ...sessVal, role: assignedRole, internId: assignedInternId });
+            }
+          }
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          user: {
+            id: session.userId,
+            email: session.email,
+            role: assignedRole,
+            internId: assignedInternId,
+            emailVerified: true
+          }
+        });
       }
 
       // 13. Auth: update current profile
@@ -1757,22 +2240,38 @@ export function createServer(options: ServerOptions = {}): http.Server {
           }
         }
 
+        const emailChanged = normalizeEmail(String(session.email || '')) !== email;
+        const nextEmailVerified = emailChanged ? false : Boolean(session.emailVerified);
+
         const memoryUser = state.users.get(session.userId);
-        if (memoryUser) state.users.set(session.userId, { ...memoryUser, name, email });
+        if (memoryUser) {
+          state.users.set(session.userId, {
+            ...memoryUser,
+            name,
+            email,
+            emailVerified: nextEmailVerified
+          });
+        }
         await postgresService.query(
-          'UPDATE users SET name = $1, email = $2, updated_at = NOW() WHERE id = $3',
+          emailChanged
+            ? 'UPDATE users SET name = $1, email = $2, email_verified = FALSE, email_verified_at = NULL, updated_at = NOW() WHERE id = $3'
+            : 'UPDATE users SET name = $1, email = $2, updated_at = NOW() WHERE id = $3',
           [name, email, session.userId]
         );
+        if (emailChanged) {
+          await issueEmailVerification(session.userId, email);
+        }
 
         session.name = name;
         session.email = email;
+        session.emailVerified = nextEmailVerified;
         state.sessions.set(session.token, session);
         await postgresService.query(
           'UPDATE sessions SET name = $1, email = $2 WHERE token = $3',
           [name, email, session.token]
         );
 
-        return sendJson(res, 200, { success: true, message: 'Profile updated successfully.' });
+        return sendJson(res, 200, { success: true, message: 'Profile updated successfully.', emailVerified: nextEmailVerified });
       }
 
       // 14. Certificates: public verification
@@ -1854,32 +2353,11 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // Knowledge Contribution Submission
       if (pathname === '/api/interns/suggestions' && method === 'POST') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
-
-        // 2. Restrict submissions to interns and administrators
-        if (!['intern', 'admin'].includes(String(session.role))) {
-          return sendJson(res, 403, {
-            success: false,
-            error: 'Only interns and administrators can submit knowledge contributions.'
-          });
-        }
+        // 1. Authenticate & enforce verified InternOps role (intern, team_lead, admin)
+        const session = await requireInternOpsSession(
+          'Only interns, team leads, and administrators can submit knowledge contributions.'
+        );
+        if (!session) return;
 
         // 3. Validate the submitted contribution
         const body = await readJsonBody(req) as Record<string, unknown>;
@@ -1938,6 +2416,198 @@ export function createServer(options: ServerOptions = {}): http.Server {
         });
       }
 
+
+      // Admin: Controlled Intern / Team Lead Role Provisioning
+      if (pathname === '/api/admin/interns/provision' && method === 'POST') {
+        const adminSession = await requireVerifiedAdminSession();
+        if (!adminSession) return;
+
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        const targetUserIdRaw = cleanString(body.userId, 64, 1);
+        const targetEmailRaw = isValidEmail(body.email) ? normalizeEmail(body.email) : null;
+        if (!targetUserIdRaw && !targetEmailRaw) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'A target userId or valid email address is required.'
+          });
+        }
+
+        if (typeof body.role === 'string' && body.role.trim().toLowerCase() === 'admin') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Admin role assignment is not permitted via intern provisioning.',
+            code: 'forbidden_provision_role'
+          });
+        }
+        const targetRole = normalizeProvisionableRole(body.role);
+        if (!targetRole) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'role must be "candidate", "intern", or "team_lead".'
+          });
+        }
+
+        const requestedInternId =
+          typeof body.internId === 'string' && body.internId.trim()
+            ? body.internId.trim().toUpperCase()
+            : null;
+        if (requestedInternId && !INTERN_ID_REGEX.test(requestedInternId)) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'internId must match INT-<ALPHANUMERIC> format.'
+          });
+        }
+
+        let targetUser: any = null;
+        if (targetUserIdRaw) {
+          targetUser = state.users.get(targetUserIdRaw) ?? null;
+          if (!targetUser) {
+            const rows = await postgresService.query('SELECT * FROM users WHERE id = $1 LIMIT 1', [targetUserIdRaw]);
+            if (rows?.length) targetUser = rows[0];
+          }
+        } else if (targetEmailRaw) {
+          for (const user of state.users.values()) {
+            if (user.email === targetEmailRaw) {
+              targetUser = user;
+              break;
+            }
+          }
+          if (!targetUser) {
+            const rows = await postgresService.query('SELECT * FROM users WHERE email = $1 LIMIT 1', [targetEmailRaw]);
+            if (rows?.length) targetUser = rows[0];
+          }
+        }
+
+        if (!targetUser) {
+          return sendJson(res, 404, { success: false, error: 'Target user not found.' });
+        }
+
+        const resolvedUserId = String(targetUser.id);
+        const existingRole = normalizeCanonicalRole(targetUser.role);
+        if (existingRole === 'admin') {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Administrator accounts cannot be modified through intern provisioning.',
+            code: 'forbidden'
+          });
+        }
+
+        const targetEmailVerified = Boolean(targetUser.emailVerified ?? targetUser.email_verified ?? false);
+        if (targetRole !== 'candidate' && !targetEmailVerified) {
+          return sendJson(res, 403, {
+            success: false,
+            error: 'Target account must have a verified email before provisioning intern or team_lead access.',
+            code: 'email_not_verified'
+          });
+        }
+
+        const nextInternId =
+          targetRole === 'candidate'
+            ? undefined
+            : requestedInternId ||
+              (typeof (targetUser.internId ?? targetUser.intern_id) === 'string' &&
+              INTERN_ID_REGEX.test(String(targetUser.internId ?? targetUser.intern_id).toUpperCase())
+                ? String(targetUser.internId ?? targetUser.intern_id).toUpperCase()
+                : `INT-${resolvedUserId.slice(4, 16).toUpperCase()}`);
+
+        const updatedUser = {
+          ...targetUser,
+          role: targetRole,
+          internId: nextInternId,
+          emailVerified: targetEmailVerified
+        };
+        if (state.users.has(resolvedUserId)) {
+          state.users.set(resolvedUserId, updatedUser);
+        }
+
+        await postgresService.query(
+          'UPDATE users SET role = $1, intern_id = $2, updated_at = NOW() WHERE id = $3',
+          [targetRole, nextInternId ?? null, resolvedUserId]
+        );
+
+        if (targetRole === 'candidate') {
+          // Revoke existing sessions immediately upon role demotion.
+          for (const [sessKey, sessVal] of state.sessions.entries()) {
+            if (sessVal.userId === resolvedUserId) state.sessions.delete(sessKey);
+          }
+          await postgresService.query('DELETE FROM sessions WHERE user_id = $1', [resolvedUserId]);
+        } else {
+          for (const [sessKey, sessVal] of state.sessions.entries()) {
+            if (sessVal.userId === resolvedUserId) {
+              state.sessions.set(sessKey, { ...sessVal, role: targetRole, internId: nextInternId });
+            }
+          }
+          await postgresService.query(
+            'UPDATE sessions SET role = $1, intern_id = $2 WHERE user_id = $3',
+            [targetRole, nextInternId ?? null, resolvedUserId]
+          );
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          user: userPublic(updatedUser)
+        });
+      }
+
+      // Admin: Create single-use hashed intern/team_lead provisioning invite
+      if (pathname === '/api/admin/interns/invites' && method === 'POST') {
+        const adminSession = await requireVerifiedAdminSession();
+        if (!adminSession) return;
+
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        if (!isValidEmail(body.email)) {
+          return sendJson(res, 400, { success: false, error: 'A valid invitee email address is required.' });
+        }
+        const cleanEmail = normalizeEmail(body.email);
+
+        const assignedRole = normalizeProvisionableRole(body.role ?? 'intern');
+        if (!assignedRole || assignedRole === 'candidate') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'Invite assigned role must be "intern" or "team_lead".'
+          });
+        }
+
+        const requestedInternId =
+          typeof body.internId === 'string' && body.internId.trim()
+            ? body.internId.trim().toUpperCase()
+            : `INT-${generateId('').slice(1, 13).toUpperCase()}`;
+        if (!INTERN_ID_REGEX.test(requestedInternId)) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'internId must match INT-<ALPHANUMERIC> format.'
+          });
+        }
+
+        const rawInviteToken = `inv_${generateSessionToken()}`;
+        const inviteHash = hashSessionToken(rawInviteToken);
+        const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+
+        state.internProvisioningTokens.set(inviteHash, {
+          token: inviteHash,
+          email: cleanEmail,
+          assignedRole,
+          internId: requestedInternId,
+          issuedBy: adminSession.userId,
+          expiresAt,
+          used: false
+        });
+        await postgresService.query(
+          `INSERT INTO intern_provisioning_tokens
+             (token, email, assigned_role, intern_id, issued_by, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [inviteHash, cleanEmail, assignedRole, requestedInternId, adminSession.userId, expiresAt]
+        );
+
+        return sendJson(res, 201, {
+          success: true,
+          inviteToken: rawInviteToken,
+          email: cleanEmail,
+          assignedRole,
+          internId: requestedInternId,
+          expiresAt
+        });
+      }
 
       // Admin: List knowledge contributions for review
       if (pathname === '/api/admin/knowledge-contributions' && method === 'GET') {
@@ -2499,24 +3169,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // 17. Intern requests
       if (pathname === '/api/requests' && method === 'GET') {
-        const token = authToken(req);
-        if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
-        const session = await resolveSession(token);
-        if (!session) return sendJson(res, 401, { success: false, error: 'Invalid or expired session token.' });
-
-        if (!['intern', 'team_lead', 'admin'].includes(String(session.role))) {
-          return sendJson(res, 403, {
-            success: false,
-            error: 'You are not authorized to view intern requests.'
-          });
-        }
-
-        if (!['intern', 'team_lead', 'admin'].includes(String(session.role))) {
-          return sendJson(res, 403, {
-            success: false,
-            error: 'You are not authorized to view intern requests.'
-          });
-        }
+        const session = await requireInternOpsSession('You are not authorized to view intern requests.');
+        if (!session) return;
 
         const internId = session.internId ?? session.intern_id;
         const rows = session.role === 'admin' || session.role === 'team_lead'
@@ -2551,21 +3205,13 @@ export function createServer(options: ServerOptions = {}): http.Server {
       }
 
       if (pathname === '/api/requests' && method === 'POST') {
-        const token = authToken(req);
-        if (!token) return sendJson(res, 401, { success: false, error: 'Unauthorized: No token provided.' });
+        const session = await requireInternOpsSession('Only verified interns and team leads can submit requests.');
+        if (!session) return;
 
-        const session = await resolveSession(token);
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
-
-        if (session.role !== 'intern') {
+        if (!['intern', 'team_lead'].includes(String(session.role))) {
           return sendJson(res, 403, {
             success: false,
-            error: 'Only interns can submit requests.'
+            error: 'Only interns and team leads can submit requests.'
           });
         }
 

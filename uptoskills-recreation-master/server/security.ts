@@ -304,12 +304,20 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return result;
 }
 
+function resolveSameSite(explicit?: 'Lax' | 'Strict' | 'None'): 'Lax' | 'Strict' | 'None' {
+  const candidate = explicit ?? process.env.COOKIE_SAMESITE ?? 'Lax';
+  if (candidate === 'Strict' || candidate === 'None' || candidate === 'Lax') {
+    return candidate;
+  }
+  return 'Lax';
+}
+
 export function buildSessionCookie(
   token: string,
   maxAgeSeconds: number,
   options: { secure?: boolean; sameSite?: 'Lax' | 'Strict' | 'None' } = {}
 ): string {
-  const sameSite = options.sameSite ?? (process.env.COOKIE_SAMESITE as 'Lax' | 'Strict' | 'None' | undefined) ?? 'Lax';
+  const sameSite = resolveSameSite(options.sameSite);
   const secure = options.secure ?? (
     sameSite === 'None' ||
     process.env.COOKIE_SECURE === '1' ||
@@ -331,7 +339,7 @@ export function buildSessionCookie(
 export function clearSessionCookie(
   options: { secure?: boolean; sameSite?: 'Lax' | 'Strict' | 'None' } = {}
 ): string {
-  const sameSite = options.sameSite ?? (process.env.COOKIE_SAMESITE as 'Lax' | 'Strict' | 'None' | undefined) ?? 'Lax';
+  const sameSite = resolveSameSite(options.sameSite);
   const secure = options.secure ?? (
     sameSite === 'None' ||
     process.env.COOKIE_SECURE === '1' ||
@@ -362,6 +370,59 @@ function isLocalDevelopmentOrigin(origin: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
 }
 
+function isSameHostOrigin(origin: string, hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === hostHeader;
+  } catch {
+    return false;
+  }
+}
+
+export function isOriginAllowed(origin: string, hostHeader?: string): boolean {
+  return (
+    configuredOrigins().includes(origin) ||
+    isLocalDevelopmentOrigin(origin) ||
+    isSameHostOrigin(origin, hostHeader)
+  );
+}
+
+/**
+ * Verifies Origin / Sec-Fetch-Site headers on cookie-authenticated mutations.
+ * Bearer-token API calls and non-browser same-origin test requests pass;
+ * cross-site browser origins not in allowlist fail closed.
+ */
+export function isCookieOriginAuthorized(req: http.IncomingMessage): boolean {
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (!originHeader || !isOriginAllowed(originHeader, req.headers.host)) {
+      return false;
+    }
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader) {
+    return isOriginAllowed(originHeader, req.headers.host);
+  }
+
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (refererHeader) {
+    try {
+      const refOrigin = new URL(refererHeader).origin;
+      return isOriginAllowed(refOrigin, req.headers.host);
+    } catch {
+      return false;
+    }
+  }
+
+  if (resolveSameSite() === 'None' && process.env.NODE_ENV === 'production') {
+    return Boolean(req.headers['x-requested-with']);
+  }
+  return true;
+}
+
 /**
  * Returns CORS headers only for explicitly allowed origins. There is no
  * wildcard fallback: cross-origin browser access must be configured.
@@ -376,7 +437,7 @@ export function getCorsHeaders(origin: string | undefined): Record<string, strin
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-CSRF-Token',
     'Access-Control-Max-Age': '600',
     Vary: 'Origin'
   };

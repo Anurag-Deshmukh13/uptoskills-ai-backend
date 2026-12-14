@@ -140,6 +140,19 @@ CREATE TABLE IF NOT EXISTS email_verification_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user_id ON email_verification_tokens(user_id);
 
+CREATE TABLE IF NOT EXISTS intern_provisioning_tokens (
+    token VARCHAR(128) PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    assigned_role VARCHAR(32) NOT NULL CHECK (assigned_role IN ('candidate', 'intern', 'team_lead')),
+    intern_id VARCHAR(64),
+    issued_by VARCHAR(64) REFERENCES users(id) ON DELETE SET NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    used_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_intern_provisioning_tokens_email ON intern_provisioning_tokens(email);
+
 -- 8. Certificates (public verification registry)
 CREATE TABLE IF NOT EXISTS certificates (
     token VARCHAR(128) PRIMARY KEY,
