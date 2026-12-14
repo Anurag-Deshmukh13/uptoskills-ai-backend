@@ -41,6 +41,7 @@ import {
   generateId,
   generateSessionToken,
   buildSessionCookie,
+  buildAnonConversationCookie,
   clearSessionCookie,
   getClientIp,
   getCorsHeaders,
@@ -53,8 +54,28 @@ import {
   parseCookies,
   readJsonBody,
   SESSION_COOKIE_NAME,
+  ANON_CONVERSATION_COOKIE_NAME,
   verifyPassword
 } from './security';
+import {
+  ConversationCaller,
+  ConversationOwner,
+  MAX_CONTEXT_HISTORY_FETCH_MESSAGES,
+  MAX_CONTEXT_HISTORY_TURNS,
+  buildOwnerPredicate,
+  canCallerAccessInternOps,
+  cleanTitleFromPrompt,
+  computeConversationExpiresAt,
+  defaultClarificationState,
+  extractClarificationStateFromRow,
+  mintAnonymousConversationToken,
+  readAnonymousConversationToken,
+  resolveConversationTtlMs,
+  scheduleThrottledExpiredConversationPurge,
+  selectRecentConversationTurns,
+  serializeConversationRow,
+  verifyConversationScopeAccess
+} from './conversations';
 
 const PORT = parseInt(process.env.PORT || '5000', 10);
 
@@ -289,6 +310,17 @@ const FORBIDDEN_AI_CHAT_FIELDS = [
   'intern_id',
   'trustedAuthContext',
   'trusted_auth_context',
+  'history',
+  'conversationHistory',
+  'conversation_history',
+  'clarificationState',
+  'clarification_state',
+  'pendingClarification',
+  'pending_clarification',
+  'effectiveQuery',
+  'effective_query',
+  'resolvedFromContext',
+  'resolved_from_context',
 ] as const;
 
 const INTERN_ID_REGEX = /^INT-[A-Z0-9-]{4,32}$/;
@@ -307,6 +339,9 @@ export interface ServerOptions {
   aiRouter?: AIRouter;
   pythonRagClient?: PythonRagClient;
   seedUsers?: SeedUserInput[];
+  conversationTtlMs?: number;
+  anonymousConversationTtlMs?: number;
+  expiryCleanupIntervalMs?: number;
   onEmailVerificationToken?: (info: { userId: string; email: string; token: string }) => void;
   onPasswordResetToken?: (info: { userId: string; email: string; token: string }) => void;
 }
@@ -314,6 +349,7 @@ export interface ServerOptions {
 export function createServer(options: ServerOptions = {}): http.Server {
   const aiRouter = options.aiRouter ?? createDefaultAIRouter();
   const pythonRagClient = options.pythonRagClient ?? new HttpPythonRagClient();
+  const inFlightIdempotentChats = new Map<string, Promise<Record<string, unknown>>>();
 
   if (options.seedUsers && options.seedUsers.length > 0) {
     if (process.env.NODE_ENV === 'production') {
@@ -377,9 +413,11 @@ export function createServer(options: ServerOptions = {}): http.Server {
       // Enforce Origin / Sec-Fetch-Site CSRF protection on cookie-authenticated mutations.
       const reqBearer = bearerToken(req);
       const reqCookies = parseCookies(req.headers.cookie);
+      const hasCookieAuth =
+        (!reqBearer && Boolean(reqCookies[SESSION_COOKIE_NAME])) ||
+        (!req.headers['x-anonymous-conversation-token'] && Boolean(reqCookies[ANON_CONVERSATION_COOKIE_NAME]));
       if (
-        !reqBearer &&
-        Boolean(reqCookies[SESSION_COOKIE_NAME]) &&
+        hasCookieAuth &&
         ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) &&
         !isCookieOriginAuthorized(req)
       ) {
@@ -465,6 +503,107 @@ export function createServer(options: ServerOptions = {}): http.Server {
         return session;
       };
 
+      const resolveConversationCaller = async (cfg: {
+        allowAnonymousPublic?: boolean;
+        mintAnonymousIfMissing?: boolean;
+        assistantRequested?: unknown;
+      } = {}): Promise<{ owner: ConversationOwner; session?: any; setCookie?: string } | null> => {
+        const token = authToken(req);
+        if (token) {
+          const session = await resolveSession(token);
+          if (!session) {
+            sendJson(res, 401, {
+              success: false,
+              error: 'Invalid or expired session.'
+            });
+            return null;
+          }
+          return {
+            owner: { kind: 'user', userId: String(session.userId) },
+            session
+          };
+        }
+
+        if (!cfg.allowAnonymousPublic || cfg.assistantRequested === 'interns_os') {
+          sendJson(res, 401, {
+            success: false,
+            error: 'Authentication required.'
+          });
+          return null;
+        }
+
+        const existingAnon = readAnonymousConversationToken(req);
+        if (existingAnon) {
+          return {
+            owner: {
+              kind: 'anonymous',
+              tokenHash: hashSessionToken(existingAnon),
+              rawToken: existingAnon,
+              isNew: false
+            }
+          };
+        }
+
+        if (cfg.mintAnonymousIfMissing) {
+          const minted = mintAnonymousConversationToken();
+          const maxAgeSec = Math.floor(
+            resolveConversationTtlMs(true, {
+              authTtlMs: options.conversationTtlMs,
+              anonymousTtlMs: options.anonymousConversationTtlMs
+            }) / 1000
+          );
+          return {
+            owner: {
+              kind: 'anonymous',
+              tokenHash: minted.tokenHash,
+              rawToken: minted.rawToken,
+              isNew: true
+            },
+            setCookie: buildAnonConversationCookie(minted.rawToken, maxAgeSec)
+          };
+        }
+
+        sendJson(res, 401, {
+          success: false,
+          error: 'Authentication required.'
+        });
+        return null;
+      };
+
+      const authorizeOwnedConversation = async (
+        db: { query: (sql: string, params?: unknown[]) => Promise<any> },
+        conversationId: string,
+        caller: ConversationCaller,
+        opts: { expectedAssistant?: 'public' | 'interns_os'; forUpdate?: boolean } = {}
+      ): Promise<Record<string, any> | null> => {
+        const ownerWhere = buildOwnerPredicate(caller.owner, 2, true);
+        const params: unknown[] = [conversationId, ...ownerWhere.params];
+        let assistantClause = '';
+        if (opts.expectedAssistant) {
+          assistantClause = ` AND assistant_type = $${ownerWhere.nextIndex}`;
+          params.push(opts.expectedAssistant);
+        }
+        const lockClause = opts.forUpdate ? ' FOR UPDATE' : '';
+        const convRes = await db.query(
+          `SELECT id, user_id, assistant_type, title, created_at, updated_at, last_activity_at, expires_at,
+                  clarification_pending, clarification_reason, clarification_candidate_domains,
+                  clarification_candidate_record_ids, clarification_original_query, clarification_turns
+           FROM conversations
+           WHERE id = $1
+             AND ${ownerWhere.clause}${assistantClause}${lockClause}`,
+          params
+        );
+        if (convRes.rows.length === 0) {
+          return null;
+        }
+        const row = convRes.rows[0];
+        const scopeDenial = verifyConversationScopeAccess(row.assistant_type, caller);
+        if (scopeDenial) {
+          throw new HttpError(scopeDenial.statusCode, scopeDenial.error, scopeDenial.code);
+        }
+        return row;
+      };
+
       // 1. Health & PostgreSQL Status Check
       if (pathname === '/api/health' || pathname === '/api/status') {
         const pgStatus = await postgresService.checkConnection();
@@ -488,30 +627,15 @@ export function createServer(options: ServerOptions = {}): http.Server {
       }
 
 
-      // Conversation Management: list the user's conversations
+      // Conversation Management: list the user's or anonymous caller's active conversations
       if (pathname === '/api/conversations' && method === 'GET') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
 
         // 2. Validate pagination parameters
         const limitParam = parsedUrl.searchParams.get('limit');
         const offsetParam = parsedUrl.searchParams.get('offset');
+        const assistantFilter = parsedUrl.searchParams.get('assistantType');
 
         const limit = limitParam === null ? 20 : Number(limitParam);
         const offset = offsetParam === null ? 0 : Number(offsetParam);
@@ -528,6 +652,22 @@ export function createServer(options: ServerOptions = {}): http.Server {
             error: 'Invalid pagination parameters. Limit must be 1-100 and offset must be 0 or greater.'
           });
         }
+        if (assistantFilter !== null && assistantFilter !== 'public' && assistantFilter !== 'interns_os') {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'assistantType filter must be "public" or "interns_os".'
+          });
+        }
+        if (assistantFilter === 'interns_os') {
+          const scopeDenial = verifyConversationScopeAccess('interns_os', caller);
+          if (scopeDenial) {
+            return sendJson(res, scopeDenial.statusCode, {
+              success: false,
+              error: scopeDenial.error,
+              code: scopeDenial.code
+            });
+          }
+        }
 
         // 3. Check PostgreSQL availability
         const pool = postgresService.getPool();
@@ -539,18 +679,41 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 4. Retrieve only this user's conversations
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        // 4. Retrieve only active conversations owned and currently authorized for this caller
+        const ownerWhere = buildOwnerPredicate(caller.owner, 1, true);
+        const queryParams: unknown[] = [...ownerWhere.params];
+        let extraFilter = '';
+        let nextIdx = ownerWhere.nextIndex;
+        const effectiveFilter =
+          assistantFilter !== null
+            ? assistantFilter
+            : canCallerAccessInternOps(caller)
+              ? null
+              : 'public';
+        if (effectiveFilter !== null) {
+          extraFilter = ` AND assistant_type = $${nextIdx}`;
+          queryParams.push(effectiveFilter);
+          nextIdx += 1;
+        }
+        queryParams.push(limit + 1, offset);
+
         const result = await pool.query(
-          `SELECT id, user_id, assistant_type, title, created_at, updated_at
+          `SELECT id, user_id, assistant_type, title, created_at, updated_at, last_activity_at, expires_at,
+                  clarification_pending, clarification_reason, clarification_candidate_domains,
+                  clarification_candidate_record_ids, clarification_original_query, clarification_turns
            FROM conversations
-           WHERE user_id = $1
+           WHERE ${ownerWhere.clause}${extraFilter}
            ORDER BY updated_at DESC, id DESC
-           LIMIT $2 OFFSET $3`,
-          [session.userId, limit + 1, offset]
+           LIMIT $${nextIdx} OFFSET $${nextIdx + 1}`,
+          queryParams
         );
 
         const hasMore = result.rows.length > limit;
-        const conversations = result.rows.slice(0, limit);
+        const conversations = result.rows.slice(0, limit).map(serializeConversationRow);
 
         return sendJson(res, 200, {
           success: true,
@@ -565,28 +728,9 @@ export function createServer(options: ServerOptions = {}): http.Server {
       }
 
 
-      // Conversation Management: create a persisted conversation
+      // Conversation Management: create a persisted conversation (authenticated or anonymous public)
       if (pathname === '/api/conversations' && method === 'POST') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
-
-        // 2. Validate the request body
+        // 1. Validate request body first so assistantType gates anonymous creation cleanly
         const body = await readJsonBody(req) as Record<string, unknown>;
         const assistantType = body.assistantType;
 
@@ -597,25 +741,36 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Interns OS is restricted to verified authorized roles
-        if (assistantType === 'interns_os') {
-          if (!isInternOpsRole(session.role)) {
-            return sendJson(res, 403, {
+        let initialTitle: string | null = null;
+        if (body.title !== undefined && body.title !== null) {
+          const cleanTitle = cleanString(body.title, 200, 1);
+          if (!cleanTitle) {
+            return sendJson(res, 400, {
               success: false,
-              error: 'You are not authorized to use Interns OS.',
-              code: 'forbidden'
+              error: 'title must be between 1 and 200 characters.'
             });
           }
-          if (session.emailVerified !== true) {
-            return sendJson(res, 403, {
-              success: false,
-              error: 'Verified email address is required to use Interns OS.',
-              code: 'email_not_verified'
-            });
-          }
+          initialTitle = cleanTitle;
         }
 
-        // 4. Ensure PostgreSQL is available
+        const caller = await resolveConversationCaller({
+          allowAnonymousPublic: assistantType === 'public',
+          mintAnonymousIfMissing: assistantType === 'public',
+          assistantRequested: assistantType
+        });
+        if (!caller) return;
+
+        // 2. Interns OS is strictly restricted to verified authorized sessions
+        const createScopeDenial = verifyConversationScopeAccess(assistantType, caller);
+        if (createScopeDenial) {
+          return sendJson(res, createScopeDenial.statusCode, {
+            success: false,
+            error: createScopeDenial.error,
+            code: createScopeDenial.code
+          });
+        }
+
+        // 3. Ensure PostgreSQL is available
         const pool = postgresService.getPool();
 
         if (!pool) {
@@ -625,54 +780,54 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 5. Create the conversation
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        const isAnon = caller.owner.kind === 'anonymous';
+        const expiresAt = computeConversationExpiresAt(isAnon, {
+          authTtlMs: options.conversationTtlMs,
+          anonymousTtlMs: options.anonymousConversationTtlMs
+        });
+
+        // 4. Create the conversation
         const result = await pool.query(
-          `INSERT INTO conversations (user_id, assistant_type)
-           VALUES ($1, $2)
-           RETURNING id, user_id, assistant_type, title, created_at, updated_at`,
-          [session.userId, assistantType]
+          `INSERT INTO conversations (user_id, anonymous_token_hash, assistant_type, title, expires_at, last_activity_at)
+           VALUES ($1, $2, $3, $4, $5, NOW())
+           RETURNING id, user_id, assistant_type, title, created_at, updated_at, last_activity_at, expires_at,
+                     clarification_pending, clarification_reason, clarification_candidate_domains,
+                     clarification_candidate_record_ids, clarification_original_query, clarification_turns`,
+          [
+            caller.owner.kind === 'user' ? caller.owner.userId : null,
+            caller.owner.kind === 'anonymous' ? caller.owner.tokenHash : null,
+            assistantType,
+            initialTitle,
+            expiresAt.toISOString()
+          ]
         );
 
-        const conversation = result.rows[0];
+        const conversation = serializeConversationRow(result.rows[0]);
+        const headers: Record<string, string> = caller.setCookie ? { 'Set-Cookie': caller.setCookie } : {};
 
         return sendJson(res, 201, {
           success: true,
           message: 'Conversation created successfully.',
           conversation
-        });
+        }, headers);
       }
 
 
-      // Conversation Management: retrieve a single conversation
+      // Conversation Management: retrieve, rename, or delete a single conversation
       const conversationRouteMatch = pathname.match(
         /^\/api\/conversations\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
       );
 
       if (conversationRouteMatch && method === 'GET') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
 
         const conversationId = conversationRouteMatch[1];
-
-        // 2. Check PostgreSQL availability
         const pool = postgresService.getPool();
-
         if (!pool) {
           return sendJson(res, 503, {
             success: false,
@@ -680,15 +835,12 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Retrieve only a conversation owned by this user
-        const result = await pool.query(
-          `SELECT id, user_id, assistant_type, title, created_at, updated_at
-           FROM conversations
-           WHERE id = $1 AND user_id = $2`,
-          [conversationId, session.userId]
-        );
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
 
-        if (result.rowCount === 0) {
+        const row = await authorizeOwnedConversation(pool, conversationId, caller);
+        if (!row) {
           return sendJson(res, 404, {
             success: false,
             error: 'Conversation not found.'
@@ -697,8 +849,128 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
         return sendJson(res, 200, {
           success: true,
-          conversation: result.rows[0]
+          conversation: serializeConversationRow(row)
         });
+      }
+
+      if (conversationRouteMatch && method === 'PATCH') {
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
+
+        const conversationId = conversationRouteMatch[1];
+        const body = await readJsonBody(req) as Record<string, unknown>;
+        const title = cleanString(body.title, 200, 1);
+        if (!title) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'title must be a non-empty string up to 200 characters.'
+          });
+        }
+
+        const pool = postgresService.getPool();
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const row = await authorizeOwnedConversation(client, conversationId, caller, { forUpdate: true });
+          if (!row) {
+            await client.query('ROLLBACK');
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Conversation not found.'
+            });
+          }
+
+          const nextExpiresAt = computeConversationExpiresAt(caller.owner.kind === 'anonymous', {
+            authTtlMs: options.conversationTtlMs,
+            anonymousTtlMs: options.anonymousConversationTtlMs
+          });
+          const ownerWhere = buildOwnerPredicate(caller.owner, 4, true);
+
+          const result = await client.query(
+            `UPDATE conversations
+             SET title = $1,
+                 updated_at = NOW(),
+                 last_activity_at = NOW(),
+                 expires_at = $2
+             WHERE id = $3 AND ${ownerWhere.clause}
+             RETURNING id, user_id, assistant_type, title, created_at, updated_at, last_activity_at, expires_at,
+                       clarification_pending, clarification_reason, clarification_candidate_domains,
+                       clarification_candidate_record_ids, clarification_original_query, clarification_turns`,
+            [title, nextExpiresAt.toISOString(), conversationId, ...ownerWhere.params]
+          );
+
+          await client.query('COMMIT');
+          return sendJson(res, 200, {
+            success: true,
+            conversation: serializeConversationRow(result.rows[0])
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      }
+
+      if (conversationRouteMatch && method === 'DELETE') {
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
+
+        const conversationId = conversationRouteMatch[1];
+        const pool = postgresService.getPool();
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.'
+          });
+        }
+
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const row = await authorizeOwnedConversation(client, conversationId, caller, { forUpdate: true });
+          if (!row) {
+            await client.query('ROLLBACK');
+            return sendJson(res, 404, {
+              success: false,
+              error: 'Conversation not found.'
+            });
+          }
+
+          const ownerWhere = buildOwnerPredicate(caller.owner, 2, true);
+          await client.query(
+            `DELETE FROM conversations
+             WHERE id = $1 AND ${ownerWhere.clause}`,
+            [conversationId, ...ownerWhere.params]
+          );
+
+          await client.query('COMMIT');
+          return sendJson(res, 200, {
+            success: true,
+            message: 'Conversation deleted successfully.',
+            conversationId
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
       }
 
 
@@ -708,30 +980,11 @@ export function createServer(options: ServerOptions = {}): http.Server {
       );
 
       if (resetRouteMatch && method === 'POST') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
 
         const conversationId = resetRouteMatch[1];
-
-        // 2. Check PostgreSQL availability
         const pool = postgresService.getPool();
-
         if (!pool) {
           return sendJson(res, 503, {
             success: false,
@@ -739,21 +992,18 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Delete messages and update conversation atomically
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        // Delete messages, clear temporary clarification state, and update conversation atomically
         const client = await pool.connect();
 
         try {
           await client.query('BEGIN');
 
-          const ownershipResult = await client.query(
-            `SELECT id
-             FROM conversations
-             WHERE id = $1 AND user_id = $2
-             FOR UPDATE`,
-            [conversationId, session.userId]
-          );
-
-          if (ownershipResult.rowCount === 0) {
+          const row = await authorizeOwnedConversation(client, conversationId, caller, { forUpdate: true });
+          if (!row) {
             await client.query('ROLLBACK');
 
             return sendJson(res, 404, {
@@ -768,11 +1018,24 @@ export function createServer(options: ServerOptions = {}): http.Server {
             [conversationId]
           );
 
+          const nextExpiresAt = computeConversationExpiresAt(caller.owner.kind === 'anonymous', {
+            authTtlMs: options.conversationTtlMs,
+            anonymousTtlMs: options.anonymousConversationTtlMs
+          });
+
           await client.query(
             `UPDATE conversations
-             SET updated_at = NOW()
+             SET updated_at = NOW(),
+                 last_activity_at = NOW(),
+                 expires_at = $2,
+                 clarification_pending = FALSE,
+                 clarification_reason = NULL,
+                 clarification_candidate_domains = '[]'::jsonb,
+                 clarification_candidate_record_ids = '[]'::jsonb,
+                 clarification_original_query = NULL,
+                 clarification_turns = 0
              WHERE id = $1`,
-            [conversationId]
+            [conversationId, nextExpiresAt.toISOString()]
           );
 
           await client.query('COMMIT');
@@ -781,7 +1044,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
             success: true,
             message: 'Conversation reset successfully.',
             conversationId,
-            deletedMessages: deleteResult.rowCount
+            deletedMessages: deleteResult.rowCount,
+            clarificationState: defaultClarificationState()
           });
         } catch (error) {
           await client.query('ROLLBACK');
@@ -798,26 +1062,10 @@ export function createServer(options: ServerOptions = {}): http.Server {
       );
 
       if (messageRouteMatch && method === 'POST') {
-        // 1. Authenticate the user
-        const token = authToken(req);
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
 
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
-
-        // 2. Validate the conversation ID and request body
+        // Validate the conversation ID and request body
         const conversationId = messageRouteMatch[1];
         const body = await readJsonBody(req) as Record<string, unknown>;
 
@@ -844,9 +1092,18 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Check PostgreSQL availability
-        const pool = postgresService.getPool();
+        const requestIdRaw = body.requestId ?? req.headers['x-idempotency-key'];
+        const clientRequestId = requestIdRaw !== undefined
+          ? cleanString(requestIdRaw, 120, 1)
+          : null;
+        if (requestIdRaw !== undefined && !clientRequestId) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'requestId must be a non-empty string up to 120 characters.'
+          });
+        }
 
+        const pool = postgresService.getPool();
         if (!pool) {
           return sendJson(res, 503, {
             success: false,
@@ -854,22 +1111,17 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 4. Save the message and update the conversation atomically
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
         const client = await pool.connect();
 
         try {
           await client.query('BEGIN');
 
-          // Verify that this conversation belongs to the logged-in user
-          const ownershipResult = await client.query(
-            `SELECT id
-             FROM conversations
-             WHERE id = $1 AND user_id = $2
-             FOR UPDATE`,
-            [conversationId, session.userId]
-          );
-
-          if (ownershipResult.rowCount === 0) {
+          const row = await authorizeOwnedConversation(client, conversationId, caller, { forUpdate: true });
+          if (!row) {
             await client.query('ROLLBACK');
 
             return sendJson(res, 404, {
@@ -878,20 +1130,46 @@ export function createServer(options: ServerOptions = {}): http.Server {
             });
           }
 
+          if (clientRequestId) {
+            const existingMsg = await client.query(
+              `SELECT id, conversation_id, role, content, seq, created_at
+               FROM messages
+               WHERE conversation_id = $1 AND client_request_id = $2`,
+              [conversationId, clientRequestId]
+            );
+            if (existingMsg.rows.length > 0) {
+              await client.query('COMMIT');
+              return sendJson(res, 200, {
+                success: true,
+                duplicate: true,
+                message: 'Message already recorded.',
+                data: existingMsg.rows[0]
+              });
+            }
+          }
+
           // Insert the user message
           const messageResult = await client.query(
-            `INSERT INTO messages (conversation_id, role, content)
-             VALUES ($1, $2, $3)
-             RETURNING id, conversation_id, role, content, created_at`,
-            [conversationId, 'user', content]
+            `INSERT INTO messages (conversation_id, role, content, client_request_id)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, conversation_id, role, content, seq, created_at`,
+            [conversationId, 'user', content, clientRequestId]
           );
 
-          // Update conversation activity timestamp
+          const nextExpiresAt = computeConversationExpiresAt(caller.owner.kind === 'anonymous', {
+            authTtlMs: options.conversationTtlMs,
+            anonymousTtlMs: options.anonymousConversationTtlMs
+          });
+          const nextTitle = row.title ? null : cleanTitleFromPrompt(content);
+
           await client.query(
             `UPDATE conversations
-             SET updated_at = NOW()
+             SET updated_at = NOW(),
+                 last_activity_at = NOW(),
+                 expires_at = $2,
+                 title = COALESCE(title, $3)
              WHERE id = $1`,
-            [conversationId]
+            [conversationId, nextExpiresAt.toISOString(), nextTitle]
           );
 
           await client.query('COMMIT');
@@ -912,28 +1190,12 @@ export function createServer(options: ServerOptions = {}): http.Server {
 
       // Conversation Management: retrieve conversation messages
       if (messageRouteMatch && method === 'GET') {
-        // 1. Authenticate the user
-        const token = authToken(req);
-
-        if (!token) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Authentication required.'
-          });
-        }
-
-        const session = await resolveSession(token);
-
-        if (!session) {
-          return sendJson(res, 401, {
-            success: false,
-            error: 'Invalid or expired session.'
-          });
-        }
+        const caller = await resolveConversationCaller({ allowAnonymousPublic: true });
+        if (!caller) return;
 
         const conversationId = messageRouteMatch[1];
 
-        // 2. Validate pagination parameters
+        // Validate pagination parameters
         const limitParam = parsedUrl.searchParams.get('limit');
         const offsetParam = parsedUrl.searchParams.get('offset');
 
@@ -953,9 +1215,7 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 3. Check PostgreSQL availability
         const pool = postgresService.getPool();
-
         if (!pool) {
           return sendJson(res, 503, {
             success: false,
@@ -963,26 +1223,24 @@ export function createServer(options: ServerOptions = {}): http.Server {
           });
         }
 
-        // 4. Verify conversation ownership
-        const ownershipResult = await pool.query(
-          `SELECT id
-           FROM conversations
-           WHERE id = $1 AND user_id = $2`,
-          [conversationId, session.userId]
-        );
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
 
-        if (ownershipResult.rowCount === 0) {
+        const row = await authorizeOwnedConversation(pool, conversationId, caller);
+        if (!row) {
           return sendJson(res, 404, {
             success: false,
             error: 'Conversation not found.'
           });
         }
-        // 5. Retrieve the newest messages first
+
+        // Retrieve the newest messages first by monotonic seq
         const messagesResult = await pool.query(
-          `SELECT id, conversation_id, role, content, created_at
+          `SELECT id, conversation_id, role, content, seq, created_at
            FROM messages
            WHERE conversation_id = $1
-           ORDER BY created_at DESC, id DESC
+           ORDER BY seq DESC, created_at DESC, id DESC
            LIMIT $2 OFFSET $3`,
           [conversationId, limit + 1, offset]
         );
@@ -1191,23 +1449,46 @@ export function createServer(options: ServerOptions = {}): http.Server {
           }
         }
 
+        const userMessageIdRaw = body.userMessageId;
+        if (
+          userMessageIdRaw !== undefined &&
+          (
+            typeof userMessageIdRaw !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userMessageIdRaw)
+          )
+        ) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'userMessageId must be a valid UUID.',
+            code: 'invalid_user_message_id'
+          });
+        }
+        const userMessageId = typeof userMessageIdRaw === 'string' ? userMessageIdRaw : null;
+        if (userMessageId !== null && conversationId === undefined) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'userMessageId requires a conversationId.',
+            code: 'invalid_user_message_id'
+          });
+        }
+
+        const requestIdRaw = body.requestId ?? req.headers['x-idempotency-key'];
+        const clientRequestId = requestIdRaw !== undefined
+          ? cleanString(requestIdRaw, 120, 1)
+          : null;
+        if (requestIdRaw !== undefined && !clientRequestId) {
+          return sendJson(res, 400, {
+            success: false,
+            error: 'requestId must be a non-empty string up to 120 characters.',
+            code: 'invalid_request_id'
+          });
+        }
+
         const token = authToken(req);
         let session: any = null;
+        let conversationOwner: ConversationOwner | null = null;
 
-        if (
-          token ||
-          assistant === 'interns_os' ||
-          conversationId !== undefined ||
-          documentIds !== undefined
-        ) {
-          if (!token) {
-            return sendJson(res, 401, {
-              success: false,
-              error: 'Authentication is required for this request.',
-              code: 'authentication_required'
-            });
-          }
-
+        if (token) {
           session = await resolveSession(token);
           if (!session) {
             return sendJson(res, 401, {
@@ -1216,26 +1497,45 @@ export function createServer(options: ServerOptions = {}): http.Server {
               code: 'invalid_session'
             });
           }
+          conversationOwner = { kind: 'user', userId: String(session.userId) };
 
           if (assistant === 'interns_os') {
-            if (!isInternOpsRole(session.role)) {
-              return sendJson(res, 403, {
+            const scopeDenial = verifyConversationScopeAccess('interns_os', { session });
+            if (scopeDenial) {
+              return sendJson(res, scopeDenial.statusCode, {
                 success: false,
-                error: 'This session is not authorized to use the Interns OS assistant.',
-                code: 'forbidden'
-              });
-            }
-            if (session.emailVerified !== true) {
-              return sendJson(res, 403, {
-                success: false,
-                error: 'Verified email address is required to use the Interns OS assistant.',
-                code: 'email_not_verified'
+                error: scopeDenial.error,
+                code: scopeDenial.code
               });
             }
           }
+        } else if (assistant === 'interns_os' || documentIds !== undefined) {
+          return sendJson(res, 401, {
+            success: false,
+            error: 'Authentication is required for this request.',
+            code: 'authentication_required'
+          });
+        } else if (conversationId !== undefined) {
+          const anonRaw = readAnonymousConversationToken(req);
+          if (!anonRaw) {
+            return sendJson(res, 401, {
+              success: false,
+              error: 'Authentication or anonymous conversation token is required.',
+              code: 'authentication_required'
+            });
+          }
+          conversationOwner = {
+            kind: 'anonymous',
+            tokenHash: hashSessionToken(anonRaw),
+            rawToken: anonRaw
+          };
         }
 
-        const aiLimitKey = session ? `ai:user:${session.userId}` : `ai:${ip}`;
+        const aiLimitKey = session
+          ? `ai:user:${session.userId}`
+          : conversationOwner?.kind === 'anonymous'
+            ? `ai:anon:${conversationOwner.tokenHash.slice(0, 16)}`
+            : `ai:${ip}`;
         const aiLimit = aiLimiter.check(aiLimitKey, 30, 60_000);
         if (!aiLimit.allowed) {
           return sendJson(res, 429, {
@@ -1245,67 +1545,8 @@ export function createServer(options: ServerOptions = {}): http.Server {
           }, { 'Retry-After': String(aiLimit.retryAfterSeconds) });
         }
 
-        let messages = normalizeChatMessages(body.messages);
-
-        let conversationPool: any = null;
-        let currentUserMessage: { role: 'user' | 'assistant'; content: string } | null = null;
-        let assistantMessageId: string | null = null;
-
-        // Verify ownership and assistant type for persisted conversations.
-        if (conversationId !== undefined) {
-          const pool = postgresService.getPool();
-          conversationPool = pool;
-
-          if (!pool) {
-            return sendJson(res, 503, {
-              success: false,
-              error: 'Conversation storage is currently unavailable.',
-              code: 'database_unavailable'
-            });
-          }
-
-          const conversationResult = await pool.query(
-            `SELECT id
-             FROM conversations
-             WHERE id = $1
-               AND user_id = $2
-               AND assistant_type = $3`,
-            [conversationId, session.userId, assistant]
-          );
-
-          if (conversationResult.rows.length === 0) {
-            return sendJson(res, 404, {
-              success: false,
-              error: 'Conversation not found or you do not have access to it.',
-              code: 'conversation_not_found'
-            });
-          }
-
-          // Load recent conversation history from PostgreSQL.
-          const historyResult = await pool.query(
-            `SELECT role, content
-             FROM messages
-             WHERE conversation_id = $1
-             ORDER BY created_at DESC, id DESC
-             LIMIT 6`,
-            [conversationId]
-          );
-
-          // Reverse the results to restore chronological order.
-          const storedHistory = historyResult.rows.reverse().map((row: any) => ({
-            role: row.role as 'user' | 'assistant',
-            content: String(row.content).slice(-3000)
-          }));
-
-          // Keep only the latest user prompt from the client.
-          // Previous client-supplied history is not trusted.
-          currentUserMessage = messages[messages.length - 1];
-
-          messages = [
-            ...storedHistory,
-            currentUserMessage
-          ];
-        }
+        const rawMessages = normalizeChatMessages(body.messages);
+        const currentUserMessage = rawMessages[rawMessages.length - 1];
 
         // Derive Python RAG auth assertion strictly from verified server session state.
         const serverRole = session ? normalizeCanonicalRole(session.role) ?? 'candidate' : 'candidate';
@@ -1332,86 +1573,366 @@ export function createServer(options: ServerOptions = {}): http.Server {
                   anonymous: true
                 };
 
-        let ragOutcome;
-        try {
-          ragOutcome = await pythonRagClient.chat({
-            assistant,
-            messages,
-            conversationId: typeof conversationId === 'string' ? conversationId : undefined,
-            documentIds,
-            authContext: ragAuthContext
-          });
-        } catch (err) {
-          if (err instanceof PythonRagUnavailableError) {
-            return sendJson(res, err.statusCode, {
-              success: false,
-              error: err.message,
-              code: err.errorCode,
-              grounded: false
+        const runPythonRag = async (
+          chatMessages: Array<{ role: 'user' | 'assistant'; content: string }>,
+          clarState: ReturnType<typeof defaultClarificationState> | null
+        ) => {
+          try {
+            return await pythonRagClient.chat({
+              assistant,
+              messages: chatMessages,
+              conversationId: typeof conversationId === 'string' ? conversationId : undefined,
+              documentIds,
+              clarificationState: clarState,
+              authContext: ragAuthContext
             });
+          } catch (err) {
+            if (err instanceof PythonRagUnavailableError) {
+              throw new HttpError(err.statusCode, err.message, err.errorCode);
+            }
+            throw new HttpError(
+              503,
+              'Python RAG service failed; fail-closed without direct LLM fallback.',
+              'rag_service_unavailable'
+            );
           }
-          return sendJson(res, 503, {
-            success: false,
-            error: 'Python RAG service failed; fail-closed without direct LLM fallback.',
-            code: 'rag_service_unavailable',
-            grounded: false
+        };
+
+        // Stateless request (no persisted conversationId): forward only current user message
+        if (conversationId === undefined || !conversationOwner) {
+          let ragOutcome;
+          try {
+            ragOutcome = await runPythonRag([currentUserMessage], null);
+          } catch (err) {
+            if (err instanceof HttpError) {
+              return sendJson(res, err.statusCode, {
+                success: false,
+                error: err.message,
+                code: err.code,
+                grounded: false
+              });
+            }
+            throw err;
+          }
+
+          return sendJson(res, 200, {
+            success: true,
+            assistant,
+            conversationId: null,
+            duplicate: false,
+            answer: ragOutcome.answer,
+            responseStatus: ragOutcome.response_status,
+            messageId: null,
+            provider: ragOutcome.provider,
+            model: ragOutcome.model,
+            grounded: ragOutcome.grounded,
+            citations: ragOutcome.citations,
+            retrievedSources: ragOutcome.retrieved_sources ?? [],
+            limitations: ragOutcome.limitations ?? [],
+            needsClarification: ragOutcome.needs_clarification ?? false,
+            clarificationQuestions: ragOutcome.clarification_questions ?? [],
+            clarificationState: ragOutcome.clarification_state ?? defaultClarificationState(),
+            effectiveQuery: ragOutcome.effective_query,
+            originalQuery: ragOutcome.original_query,
+            resolvedFromContext: ragOutcome.resolved_from_context ?? false,
+            fallbackUsed: false,
+            latencyMs: ragOutcome.latencyMs
           });
         }
 
-        // Persist both messages after a successful Python RAG response.
-        if (
-          conversationId !== undefined &&
-          conversationPool &&
-          currentUserMessage
-        ) {
-          const client = await conversationPool.connect();
+        // Persisted conversation path
+        const pool = postgresService.getPool();
+        if (!pool) {
+          return sendJson(res, 503, {
+            success: false,
+            error: 'Conversation storage is currently unavailable.',
+            code: 'database_unavailable'
+          });
+        }
 
+        scheduleThrottledExpiredConversationPurge(pool, {
+          minIntervalMs: options.expiryCleanupIntervalMs
+        });
+
+        const callerCtx: ConversationCaller = { owner: conversationOwner, session };
+        const convRow = await authorizeOwnedConversation(pool, conversationId, callerCtx, {
+          expectedAssistant: assistant
+        });
+        if (!convRow) {
+          return sendJson(res, 404, {
+            success: false,
+            error: 'Conversation not found or you do not have access to it.',
+            code: 'conversation_not_found'
+          });
+        }
+
+        const buildPersistedChatResponse = (
+          storedRow: Record<string, any>,
+          fallbackClarificationState: ReturnType<typeof defaultClarificationState>
+        ): Record<string, unknown> => {
+          const meta = storedRow.response_metadata && typeof storedRow.response_metadata === 'object'
+            ? (storedRow.response_metadata as Record<string, unknown>)
+            : null;
+          if (meta) {
+            return {
+              ...meta,
+              success: true,
+              assistant,
+              conversationId,
+              messageId: storedRow.id
+            };
+          }
+          return {
+            success: true,
+            assistant,
+            conversationId,
+            answer: String(storedRow.content || ''),
+            responseStatus: 'answered',
+            messageId: storedRow.id,
+            provider: { id: 'python_rag', name: 'UpToSkills Python RAG Pipeline', mode: 'python-rag' },
+            model: 'python-rag-orchestrator',
+            grounded: true,
+            citations: [],
+            retrievedSources: [],
+            limitations: [],
+            needsClarification: fallbackClarificationState.pending,
+            clarificationQuestions: [],
+            clarificationState: fallbackClarificationState,
+            fallbackUsed: false,
+            latencyMs: 0
+          };
+        };
+
+        const executePersistedChat = async (): Promise<Record<string, unknown>> => {
+          const activeRow = await authorizeOwnedConversation(pool, conversationId, callerCtx, {
+            expectedAssistant: assistant
+          });
+          if (!activeRow) {
+            throw new HttpError(404, 'Conversation not found or you do not have access to it.', 'conversation_not_found');
+          }
+          const conversationClarificationState = extractClarificationStateFromRow(activeRow);
+
+          // 1. Pre-RAG idempotency check: return completed requestId result without calling Python RAG
+          if (clientRequestId) {
+            const existingCompleted = await pool.query(
+              `SELECT id, content, response_metadata
+               FROM messages
+               WHERE conversation_id = $1 AND client_request_id = $2`,
+              [conversationId, `${clientRequestId}:assistant`]
+            );
+            if (existingCompleted.rows.length > 0) {
+              return {
+                ...buildPersistedChatResponse(existingCompleted.rows[0], conversationClarificationState),
+                duplicate: true
+              };
+            }
+          }
+
+          // 2. Identify a genuinely pre-saved user message strictly by stable identifier (ID or requestId)
+          let reusedUserMessage: { id: string; content: string; seq: number } | null = null;
+          if (userMessageId) {
+            const msgRes = await pool.query(
+              `SELECT id, role, content, seq
+               FROM messages
+               WHERE id = $1 AND conversation_id = $2`,
+              [userMessageId, conversationId]
+            );
+            if (msgRes.rows.length === 0 || msgRes.rows[0].role !== 'user') {
+              throw new HttpError(404, 'Referenced user message not found.', 'user_message_not_found');
+            }
+            const candidateRow = msgRes.rows[0];
+            if (String(candidateRow.content || '').trim() !== currentUserMessage.content) {
+              throw new HttpError(400, 'Referenced user message content does not match prompt.', 'user_message_mismatch');
+            }
+            const newerReply = await pool.query(
+              `SELECT 1
+               FROM messages
+               WHERE conversation_id = $1 AND seq > $2 AND role = 'assistant'
+               LIMIT 1`,
+              [conversationId, candidateRow.seq]
+            );
+            if (newerReply.rows.length > 0) {
+              throw new HttpError(409, 'Referenced user message already has an assistant response.', 'user_message_already_answered');
+            }
+            reusedUserMessage = {
+              id: candidateRow.id,
+              content: String(candidateRow.content),
+              seq: Number(candidateRow.seq)
+            };
+          } else if (clientRequestId) {
+            const preSavedRes = await pool.query(
+              `SELECT id, role, content, seq
+               FROM messages
+               WHERE conversation_id = $1
+                 AND client_request_id = $2
+                 AND role = 'user'
+               LIMIT 1`,
+              [conversationId, clientRequestId]
+            );
+            if (preSavedRes.rows.length > 0) {
+              const candidateRow = preSavedRes.rows[0];
+              const newerReply = await pool.query(
+                `SELECT 1
+                 FROM messages
+                 WHERE conversation_id = $1 AND seq > $2 AND role = 'assistant'
+                 LIMIT 1`,
+                [conversationId, candidateRow.seq]
+              );
+              if (newerReply.rows.length === 0) {
+                reusedUserMessage = {
+                  id: candidateRow.id,
+                  content: String(candidateRow.content),
+                  seq: Number(candidateRow.seq)
+                };
+              }
+            }
+          }
+
+          // 3. Load recent history chronologically (oldest to newest), excluding ONLY the pre-saved message by ID
+          const historyResult = await pool.query(
+            `SELECT id, role, content
+             FROM messages
+             WHERE conversation_id = $1
+             ORDER BY seq DESC, created_at DESC, id DESC
+             LIMIT $2`,
+            [conversationId, MAX_CONTEXT_HISTORY_FETCH_MESSAGES]
+          );
+
+          const chronologicalStored = historyResult.rows
+            .reverse()
+            .filter((row: any) => !reusedUserMessage || row.id !== reusedUserMessage.id)
+            .map((row: any) => ({
+              role: row.role as 'user' | 'assistant',
+              content: String(row.content).slice(-3000)
+            }));
+
+          const storedHistory = selectRecentConversationTurns(
+            chronologicalStored,
+            MAX_CONTEXT_HISTORY_TURNS
+          );
+
+          const chatPayloadMessages = [
+            ...storedHistory,
+            currentUserMessage
+          ];
+
+          // 4. Invoke Python RAG once
+          const ragOutcome = await runPythonRag(chatPayloadMessages, conversationClarificationState);
+          const nextClarificationState = ragOutcome.clarification_state ?? defaultClarificationState();
+
+          const baseResponsePayload: Record<string, unknown> = {
+            success: true,
+            assistant,
+            conversationId,
+            answer: ragOutcome.answer,
+            responseStatus: ragOutcome.response_status,
+            provider: ragOutcome.provider,
+            model: ragOutcome.model,
+            grounded: ragOutcome.grounded,
+            citations: ragOutcome.citations,
+            retrievedSources: ragOutcome.retrieved_sources ?? [],
+            limitations: ragOutcome.limitations ?? [],
+            needsClarification: ragOutcome.needs_clarification ?? false,
+            clarificationQuestions: ragOutcome.clarification_questions ?? [],
+            clarificationState: nextClarificationState,
+            effectiveQuery: ragOutcome.effective_query,
+            originalQuery: ragOutcome.original_query,
+            resolvedFromContext: ragOutcome.resolved_from_context ?? false,
+            fallbackUsed: false,
+            latencyMs: ragOutcome.latencyMs
+          };
+
+          // 5. Persist atomically under row lock (`FOR UPDATE`), reusing pre-saved user row when present
+          const client = await pool.connect();
           try {
             await client.query('BEGIN');
 
-            const ownershipCheck = await client.query(
-              `SELECT id
-               FROM conversations
-               WHERE id = $1
-                 AND user_id = $2
-                 AND assistant_type = $3
-               FOR UPDATE`,
-              [conversationId, session.userId, assistant]
-            );
-
-            if (ownershipCheck.rows.length === 0) {
+            const lockedConv = await authorizeOwnedConversation(client, conversationId, callerCtx, {
+              expectedAssistant: assistant,
+              forUpdate: true
+            });
+            if (!lockedConv) {
               await client.query('ROLLBACK');
-
-              return sendJson(res, 404, {
-                success: false,
-                error: 'Conversation not found or you do not have access to it.',
-                code: 'conversation_not_found'
-              });
+              throw new HttpError(404, 'Conversation not found or you do not have access to it.', 'conversation_not_found');
             }
 
-            await client.query(
-              `INSERT INTO messages (conversation_id, role, content, created_at)
-               VALUES ($1, 'user', $2, clock_timestamp())`,
-              [conversationId, currentUserMessage.content]
-            );
+            if (clientRequestId) {
+              const existingAssistant = await client.query(
+                `SELECT id, content, response_metadata
+                 FROM messages
+                 WHERE conversation_id = $1 AND client_request_id = $2`,
+                [conversationId, `${clientRequestId}:assistant`]
+              );
+              if (existingAssistant.rows.length > 0) {
+                await client.query('COMMIT');
+                return {
+                  ...buildPersistedChatResponse(existingAssistant.rows[0], nextClarificationState),
+                  duplicate: true
+                };
+              }
+            }
 
+            if (!reusedUserMessage) {
+              const userClientReqId = clientRequestId ? `${clientRequestId}:user` : null;
+              await client.query(
+                `INSERT INTO messages (conversation_id, role, content, client_request_id, created_at)
+                 VALUES ($1, 'user', $2, $3, clock_timestamp())`,
+                [conversationId, currentUserMessage.content, userClientReqId]
+              );
+            }
+
+            const assistantClientReqId = clientRequestId ? `${clientRequestId}:assistant` : null;
             const assistantMessageResult = await client.query(
-              `INSERT INTO messages (conversation_id, role, content, created_at)
-               VALUES ($1, 'assistant', $2, clock_timestamp())
+              `INSERT INTO messages (conversation_id, role, content, client_request_id, response_metadata, created_at)
+               VALUES ($1, 'assistant', $2, $3, $4::jsonb, clock_timestamp())
                RETURNING id`,
-              [conversationId, ragOutcome.answer]
+              [conversationId, ragOutcome.answer, assistantClientReqId, JSON.stringify(baseResponsePayload)]
             );
+            const assistantMessageId = assistantMessageResult.rows[0].id;
 
-            assistantMessageId = assistantMessageResult.rows[0].id;
+            const nextExpiresAt = computeConversationExpiresAt(
+              conversationOwner.kind === 'anonymous',
+              {
+                authTtlMs: options.conversationTtlMs,
+                anonymousTtlMs: options.anonymousConversationTtlMs
+              }
+            );
+            const nextTitle = lockedConv.title
+              ? null
+              : cleanTitleFromPrompt(currentUserMessage.content);
 
             await client.query(
               `UPDATE conversations
-               SET updated_at = NOW()
+               SET updated_at = NOW(),
+                   last_activity_at = NOW(),
+                   expires_at = $2,
+                   title = COALESCE(title, $3),
+                   clarification_pending = $4,
+                   clarification_reason = $5,
+                   clarification_candidate_domains = $6::jsonb,
+                   clarification_candidate_record_ids = $7::jsonb,
+                   clarification_original_query = $8,
+                   clarification_turns = $9
                WHERE id = $1`,
-              [conversationId]
+              [
+                conversationId,
+                nextExpiresAt.toISOString(),
+                nextTitle,
+                nextClarificationState.pending,
+                nextClarificationState.reason,
+                JSON.stringify(nextClarificationState.candidate_domains),
+                JSON.stringify(nextClarificationState.candidate_record_ids),
+                nextClarificationState.original_query,
+                nextClarificationState.clarification_turns
+              ]
             );
 
             await client.query('COMMIT');
+            return {
+              ...baseResponsePayload,
+              messageId: assistantMessageId,
+              duplicate: false
+            };
           } catch (error) {
             try {
               await client.query('ROLLBACK');
@@ -1422,25 +1943,44 @@ export function createServer(options: ServerOptions = {}): http.Server {
           } finally {
             client.release();
           }
-        }
+        };
 
-        return sendJson(res, 200, {
-          success: true,
-          assistant,
-          answer: ragOutcome.answer,
-          responseStatus: ragOutcome.response_status,
-          messageId: assistantMessageId,
-          provider: ragOutcome.provider,
-          model: ragOutcome.model,
-          grounded: ragOutcome.grounded,
-          citations: ragOutcome.citations,
-          retrievedSources: ragOutcome.retrieved_sources ?? [],
-          limitations: ragOutcome.limitations ?? [],
-          needsClarification: ragOutcome.needs_clarification ?? false,
-          clarificationQuestions: ragOutcome.clarification_questions ?? [],
-          fallbackUsed: false,
-          latencyMs: ragOutcome.latencyMs
-        });
+        try {
+          let payload: Record<string, unknown>;
+          if (clientRequestId) {
+            const flightKey = `${conversationId}:${clientRequestId}`;
+            const existingFlight = inFlightIdempotentChats.get(flightKey);
+            if (existingFlight) {
+              const firstOutcome = await existingFlight;
+              payload = { ...firstOutcome, duplicate: true };
+            } else {
+              const promise = executePersistedChat();
+              inFlightIdempotentChats.set(flightKey, promise);
+              try {
+                payload = await promise;
+              } finally {
+                inFlightIdempotentChats.delete(flightKey);
+              }
+            }
+          } else {
+            payload = await executePersistedChat();
+          }
+
+          return sendJson(res, 200, payload);
+        } catch (err) {
+          if (err instanceof HttpError) {
+            const failBody: Record<string, unknown> = {
+              success: false,
+              error: err.message,
+              code: err.code
+            };
+            if (err.statusCode >= 500 || err.code.startsWith('rag_')) {
+              failBody.grounded = false;
+            }
+            return sendJson(res, err.statusCode, failBody);
+          }
+          throw err;
+        }
       }
 
       // 4. Auth: Register
