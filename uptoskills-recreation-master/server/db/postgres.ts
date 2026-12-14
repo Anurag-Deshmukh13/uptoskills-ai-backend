@@ -36,14 +36,29 @@ export class PostgresService {
 
   private initPool() {
     const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+    const sslRootCertPath = (process.env.PGSSLROOTCERT || '').trim();
+    const sslConfig =
+      process.env.NODE_ENV === 'production'
+        ? {
+            rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false',
+            ...(sslRootCertPath && fs.existsSync(sslRootCertPath)
+              ? { ca: fs.readFileSync(sslRootCertPath, 'utf-8') }
+              : {})
+          }
+        : undefined;
 
     if (connectionString) {
       try {
         this.pool = new Pool({
           connectionString,
-          ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined,
+          ssl: sslConfig,
           connectionTimeoutMillis: 5000,
           idleTimeoutMillis: 30000
+        });
+        this.pool.on('error', (err) => {
+          this.isConnected = false;
+          this.lastError = err?.message || 'Unexpected PostgreSQL pool client error.';
+          console.warn('PostgreSQL idle client error:', err?.message || err);
         });
       } catch (err: any) {
         this.lastError = err?.message || 'Failed to initialize PostgreSQL pool.';
@@ -57,7 +72,14 @@ export class PostgresService {
           database: process.env.PGDATABASE,
           user: process.env.PGUSER || 'postgres',
           password: process.env.PGPASSWORD || '',
-          connectionTimeoutMillis: 5000
+          ssl: sslConfig,
+          connectionTimeoutMillis: 5000,
+          idleTimeoutMillis: 30000
+        });
+        this.pool.on('error', (err) => {
+          this.isConnected = false;
+          this.lastError = err?.message || 'Unexpected PostgreSQL pool client error.';
+          console.warn('PostgreSQL idle client error:', err?.message || err);
         });
       } catch (err: any) {
         this.lastError = err?.message || 'Failed to initialize PG client.';

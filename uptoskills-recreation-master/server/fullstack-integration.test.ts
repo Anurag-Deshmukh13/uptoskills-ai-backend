@@ -3,14 +3,72 @@ import { AddressInfo } from 'net';
 import { createServer } from './index';
 
 describe('full-stack application foundation endpoints', () => {
-  const server = createServer();
+  const adminEmail = `fs-admin-${Date.now()}@test.example`;
+  const verifyTokens = new Map<string, string>();
+  const resetTokens = new Map<string, string>();
+  const server = createServer({
+    seedUsers: [
+      {
+        name: 'Fullstack Admin',
+        email: adminEmail,
+        password: 'admin-secure-password',
+        role: 'admin',
+        emailVerified: true
+      }
+    ],
+    onEmailVerificationToken: ({ email, token }) => {
+      verifyTokens.set(email, token);
+    },
+    onPasswordResetToken: ({ email, token }) => {
+      resetTokens.set(email, token);
+    }
+  });
   let baseUrl = '';
+  let adminCookie = '';
 
   beforeAll(async () => {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: adminEmail, password: 'admin-secure-password' })
+    });
+    expect(adminLogin.status).toBe(200);
+    adminCookie = adminLogin.headers.get('set-cookie')!.split(';')[0];
   });
+
+  async function provisionVerifiedIntern(name: string, email: string, password: string): Promise<string> {
+    const reg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, email, password })
+    });
+    expect(reg.status).toBe(201);
+    const verifyTok = verifyTokens.get(email);
+    expect(verifyTok).toBeTruthy();
+    const verifyRes = await fetch(`${baseUrl}/api/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: verifyTok })
+    });
+    expect(verifyRes.status).toBe(200);
+    const prov = await fetch(`${baseUrl}/api/admin/interns/provision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ email, role: 'intern' })
+    });
+    expect(prov.status).toBe(200);
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+    expect(login.status).toBe(200);
+    return login.headers.get('set-cookie')!.split(';')[0];
+  }
 
   afterAll(async () => {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -124,7 +182,7 @@ describe('full-stack application foundation endpoints', () => {
     expect(update.status).toBe(409);
   });
 
-  it('issues a development reset token and resets the password', async () => {
+  it('does not leak reset tokens over HTTP by default and resets the password once consumed', async () => {
     const email = `reset-${Date.now()}@test.example`;
     await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
@@ -139,12 +197,14 @@ describe('full-stack application foundation endpoints', () => {
     });
     expect(forgot.status).toBe(200);
     const forgotBody = await forgot.json();
-    expect(forgotBody.devResetToken).toBeTruthy();
+    expect(forgotBody.devResetToken).toBeUndefined();
+    const capturedResetToken = resetTokens.get(email);
+    expect(capturedResetToken).toBeTruthy();
 
     const reset = await fetch(`${baseUrl}/api/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: forgotBody.devResetToken, password: 'new-password' })
+      body: JSON.stringify({ token: capturedResetToken, password: 'new-password' })
     });
     expect(reset.status).toBe(200);
 
@@ -152,7 +212,7 @@ describe('full-stack application foundation endpoints', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: forgotBody.devResetToken,
+          token: capturedResetToken,
           password: 'another-password'
         })
       });
@@ -258,17 +318,7 @@ describe('full-stack application foundation endpoints', () => {
     expect(candidateSuggestion.status).toBe(403);
 
     const internEmail = `suggest-${Date.now()}@test.example`;
-    await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Suggesting Intern', email: internEmail, password: 'secure-password', role: 'intern' })
-    });
-    const login = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: internEmail, password: 'secure-password' })
-    });
-    const cookie = login.headers.get('set-cookie')!.split(';')[0];
+    const cookie = await provisionVerifiedIntern('Suggesting Intern', internEmail, 'secure-password');
 
     const suggestion = await fetch(`${baseUrl}/api/interns/suggestions`, {
       method: 'POST',
@@ -286,17 +336,7 @@ describe('full-stack application foundation endpoints', () => {
 
   it('creates and lists intern requests for the authenticated user', async () => {
     const email = `request-${Date.now()}@test.example`;
-    await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Requesting Intern', email, password: 'secure-password', role: 'intern' })
-    });
-    const login = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password: 'secure-password' })
-    });
-    const cookie = login.headers.get('set-cookie')!.split(';')[0];
+    const cookie = await provisionVerifiedIntern('Requesting Intern', email, 'secure-password');
 
     const create = await fetch(`${baseUrl}/api/requests`, {
       method: 'POST',
@@ -405,32 +445,9 @@ describe('full-stack application foundation endpoints', () => {
       expect(response.status).toBe(401);
     }
 
-    // Create and authenticate an intern.
+    // Create and authenticate a provisioned intern.
     const email = `admin-security-${Date.now()}@test.example`;
-
-    await fetch(`${baseUrl}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Security Test Intern',
-        email,
-        password: 'secure-password',
-        role: 'intern'
-      })
-    });
-
-    const login = await fetch(`${baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email,
-        password: 'secure-password'
-      })
-    });
-
-    expect(login.status).toBe(200);
-
-    const cookie = login.headers.get('set-cookie')!.split(';')[0];
+    const cookie = await provisionVerifiedIntern('Security Test Intern', email, 'secure-password');
 
     // Authenticated non-admin users must receive 403.
     for (const endpoint of endpoints) {
