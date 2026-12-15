@@ -283,6 +283,7 @@ export function getClientIp(req: http.IncomingMessage): string {
 // ---------------------------------------------------------------------------
 
 export const SESSION_COOKIE_NAME = 'uptoskills_session';
+export const ANON_CONVERSATION_COOKIE_NAME = 'uptoskills_anon_conv';
 
 export function parseCookies(header: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -312,7 +313,8 @@ function resolveSameSite(explicit?: 'Lax' | 'Strict' | 'None'): 'Lax' | 'Strict'
   return 'Lax';
 }
 
-export function buildSessionCookie(
+function buildNamedHttpOnlyCookie(
+  cookieName: string,
   token: string,
   maxAgeSeconds: number,
   options: { secure?: boolean; sameSite?: 'Lax' | 'Strict' | 'None' } = {}
@@ -325,7 +327,7 @@ export function buildSessionCookie(
   );
 
   const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `${cookieName}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `SameSite=${sameSite}`,
@@ -334,6 +336,22 @@ export function buildSessionCookie(
 
   if (secure) parts.push('Secure');
   return parts.join('; ');
+}
+
+export function buildSessionCookie(
+  token: string,
+  maxAgeSeconds: number,
+  options: { secure?: boolean; sameSite?: 'Lax' | 'Strict' | 'None' } = {}
+): string {
+  return buildNamedHttpOnlyCookie(SESSION_COOKIE_NAME, token, maxAgeSeconds, options);
+}
+
+export function buildAnonConversationCookie(
+  token: string,
+  maxAgeSeconds: number,
+  options: { secure?: boolean; sameSite?: 'Lax' | 'Strict' | 'None' } = {}
+): string {
+  return buildNamedHttpOnlyCookie(ANON_CONVERSATION_COOKIE_NAME, token, maxAgeSeconds, options);
 }
 
 export function clearSessionCookie(
@@ -437,7 +455,7 @@ export function getCorsHeaders(origin: string | undefined): Record<string, strin
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-CSRF-Token',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-CSRF-Token, X-Anonymous-Conversation-Token, X-Idempotency-Key',
     'Access-Control-Max-Age': '600',
     Vary: 'Origin'
   };

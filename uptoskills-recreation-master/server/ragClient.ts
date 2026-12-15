@@ -5,6 +5,15 @@ export interface PythonRagChatTurn {
   content: string;
 }
 
+export interface ClarificationStatePayload {
+  pending: boolean;
+  reason: string | null;
+  candidate_domains: string[];
+  candidate_record_ids: string[];
+  original_query: string | null;
+  clarification_turns: number;
+}
+
 export interface PythonRagAuthAssertionInput {
   userId?: string | null;
   sessionId?: string | null;
@@ -19,6 +28,7 @@ export interface PythonRagChatInput {
   conversationId?: string;
   documentIds?: string[];
   topK?: number;
+  clarificationState?: ClarificationStatePayload | null;
   authContext: PythonRagAuthAssertionInput;
 }
 
@@ -43,12 +53,41 @@ export interface PythonRagChatResult {
   limitations?: string[];
   needs_clarification?: boolean;
   clarification_questions?: string[];
+  effective_query?: string;
+  original_query?: string;
+  resolved_from_context?: boolean;
+  clarification_state?: ClarificationStatePayload | null;
   latencyMs: number;
 }
 
 export interface PythonRagClient {
   isConfigured(): boolean;
   chat(input: PythonRagChatInput): Promise<PythonRagChatResult>;
+}
+
+function normalizeReturnedClarificationState(raw: unknown): ClarificationStatePayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const candidateDomains = Array.isArray(obj.candidate_domains)
+    ? obj.candidate_domains.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const candidateRecordIds = Array.isArray(obj.candidate_record_ids)
+    ? obj.candidate_record_ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const turnsRaw = typeof obj.clarification_turns === 'number' && Number.isFinite(obj.clarification_turns)
+    ? Math.max(0, Math.floor(obj.clarification_turns))
+    : 0;
+  return {
+    pending: obj.pending === true,
+    reason: typeof obj.reason === 'string' && obj.reason.trim().length > 0 ? obj.reason : null,
+    candidate_domains: candidateDomains,
+    candidate_record_ids: candidateRecordIds,
+    original_query:
+      typeof obj.original_query === 'string' && obj.original_query.trim().length > 0
+        ? obj.original_query
+        : null,
+    clarification_turns: turnsRaw,
+  };
 }
 
 export class PythonRagUnavailableError extends Error {
@@ -149,6 +188,7 @@ export class HttpPythonRagClient implements PythonRagClient {
           conversation_id: input.conversationId ?? null,
           document_ids: input.documentIds ?? null,
           top_k: input.topK ?? null,
+          clarification_state: input.clarificationState ?? null,
         }),
         signal: controller.signal,
       });
@@ -216,6 +256,10 @@ export class HttpPythonRagClient implements PythonRagClient {
         clarification_questions: Array.isArray(parsed.clarification_questions)
           ? (parsed.clarification_questions as string[])
           : [],
+        effective_query: typeof parsed.effective_query === 'string' ? parsed.effective_query : undefined,
+        original_query: typeof parsed.original_query === 'string' ? parsed.original_query : undefined,
+        resolved_from_context: parsed.resolved_from_context === true,
+        clarification_state: normalizeReturnedClarificationState(parsed.clarification_state),
         latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : 0,
       };
     } catch (err) {
